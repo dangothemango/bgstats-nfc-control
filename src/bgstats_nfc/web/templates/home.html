@@ -2,15 +2,6 @@
 {% block content %}
 
 <section class="card">
-  <h2>Test a Tag URL</h2>
-  <p class="small muted">Enter an 8-char tag ID (or paste a full <span class="mono">/t/...</span> URL) to simulate an iPhone NFC tap.</p>
-  <form id="manual-tap-form" class="row">
-    <input id="manual-tag-input" type="text" placeholder="e.g. demo0001 or k7m2x9p4" autocomplete="off" autocapitalize="none">
-    <button type="submit" class="btn btn-primary">Simulate Tap</button>
-  </form>
-</section>
-
-<section class="card">
   <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
     <h2 style="margin: 0;">Shelves ({{ shelves | length }})</h2>
     <a href="/admin/provision" class="btn btn-secondary btn-sm">+ Provision Tags</a>
@@ -31,28 +22,51 @@
     </div>
     {% endfor %}
   {% else %}
-    <p class="muted small">No shelves registered yet. Tap an unregistered tag or simulate one above.</p>
+    <p class="muted small">No shelves registered yet. Tap an unregistered tag or simulate one on the <a href="/debug">Debug</a> page.</p>
   {% endif %}
 </section>
 
 <section class="card">
-  <h2>Games ({{ games | length }}{% if selected_shelf %} / {{ all_games_count }}{% endif %})</h2>
+  <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+    <h2 style="margin: 0;">Games (<span id="games-count" data-total-count="{{ all_games_count }}" data-has-shelf-filter="{{ 'true' if selected_shelf else 'false' }}">{{ games | length }}{% if selected_shelf or search_query %} / {{ all_games_count }}{% endif %}</span>)</h2>
+    <a href="/games/new" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Add Game</a>
+  </div>
+  <form id="game-search-form" method="get" action="/" class="row" style="margin-bottom: 12px;">
+    {% if selected_shelf %}
+    <input type="hidden" name="shelf" value="{{ selected_shelf }}">
+    {% endif %}
+    <input
+      id="game-search-input"
+      type="search"
+      name="q"
+      value="{{ search_query }}"
+      placeholder="Search games by name or BGG ID..."
+      aria-label="Search games"
+      autocomplete="off"
+      style="flex: 1 1 200px; width: auto;"
+    >
+    <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">Search</button>
+    {% if search_query %}
+    <a id="game-search-clear" href="/{% if selected_shelf %}?shelf={{ selected_shelf | urlencode }}{% endif %}" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">Clear</a>
+    {% endif %}
+  </form>
   <div class="filter-pills">
-    <a href="/" class="filter-pill {% if not selected_shelf %}active{% endif %}">All</a>
+    <a href="/{% if search_query %}?q={{ search_query | urlencode }}{% endif %}" class="filter-pill {% if not selected_shelf %}active{% endif %}">All</a>
     {% for s in shelves %}
-    <a href="/?shelf={{ s.shelf_id }}" class="filter-pill {% if selected_shelf == s.shelf_id %}active{% endif %}">{{ s.name }}</a>
+    <a href="/?shelf={{ s.shelf_id }}{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}" class="filter-pill {% if selected_shelf == s.shelf_id %}active{% endif %}">{{ s.name }}</a>
     {% endfor %}
-    <a href="/?shelf=__unassigned__" class="filter-pill {% if selected_shelf == '__unassigned__' %}active{% endif %}">Unassigned</a>
+    <a href="/?shelf=__unassigned__{% if search_query %}&amp;q={{ search_query | urlencode }}{% endif %}" class="filter-pill {% if selected_shelf == '__unassigned__' %}active{% endif %}">Unassigned</a>
   </div>
 
   {% if games %}
     {% for g in games %}
-    <div class="list-item">
+    <div class="list-item game-list-item" data-search-text="{{ g.name | lower }}{% if g.bgg_id %} {{ g.bgg_id }}{% endif %}">
       <div>
         <a href="/games/{{ g.game_id }}" class="list-title">{{ g.name }}</a>
         <div class="small muted">
           {% if g.shelf_name %}Shelf: <strong>{{ g.shelf_name }}</strong>{% else %}No shelf set{% endif %}
           {% if g.bgg_id %}&middot; BGG #{{ g.bgg_id }}{% endif %}
+          {% if not g.tag_id %}&middot; No tag{% endif %}
         </div>
       </div>
       {% if g.tag_id %}
@@ -62,9 +76,14 @@
       {% endif %}
     </div>
     {% endfor %}
+    <p id="games-empty-search" class="muted small" style="display: none;">No games match your search.</p>
   {% else %}
     <p class="muted small">No games match this filter yet.</p>
   {% endif %}
 </section>
+
+<div class="row" style="justify-content: flex-end; margin-top: 4px;">
+  <a href="/debug" class="small muted" style="flex: 0 0 auto;">Debug</a>
+</div>
 
 {% endblock %}

@@ -6,7 +6,13 @@
   <title>{{ title | default("BG Stats NFC Control") }}</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body{% if background_image_url %} class="has-cover-bg"{% endif %}>
+  {% if background_image_url %}
+  <div class="cover-bg-layer" aria-hidden="true">
+    <img src="{{ background_image_url }}" alt="" class="cover-bg-image" referrerpolicy="no-referrer">
+    <div class="cover-bg-scrim"></div>
+  </div>
+  {% endif %}
   <div class="app-shell">
     <header class="top-nav">
       <a href="/" class="brand">BG Stats NFC</a>

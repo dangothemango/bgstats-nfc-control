@@ -32,8 +32,10 @@
   </div>
   <div class="stepper-box stack">
     <div id="stepper-current-url" class="url-preview mono">Loading...</div>
+    <div id="stepper-status" class="small muted"></div>
     <div class="row">
-      <button id="stepper-copy-btn" type="button" class="btn btn-primary">Copy &amp; Next</button>
+      <button id="stepper-copy-btn" type="button" class="btn btn-secondary">Copy</button>
+      <button id="stepper-done-btn" type="button" class="btn btn-primary">Done &amp; Next</button>
       <button id="stepper-next-btn" type="button" class="btn btn-secondary">Skip</button>
       <a id="stepper-test-link" href="#" class="btn btn-secondary">Open Tag</a>
     </div>
@@ -64,7 +66,18 @@
     {% for item in tag_items %}
     <div class="list-item">
       <div>
+        {% if item.entity_name %}
+        <div class="list-title">
+          {% if item.entity_url %}
+          <a href="{{ item.entity_url }}" class="list-title">{{ item.entity_name }}</a>
+          {% else %}
+          {{ item.entity_name }}
+          {% endif %}
+          <span class="small muted mono">&middot; {{ item.tag.tag_id }}</span>
+        </div>
+        {% else %}
         <div class="list-title mono">{{ item.tag.tag_id }}</div>
+        {% endif %}
         <div class="small muted">
           {{ item.tag.status }}{% if item.tag.tag_type %} ({{ item.tag.tag_type }}){% endif %}
           {% if item.tag.batch_id %}&middot; {{ item.tag.batch_id }}{% endif %}

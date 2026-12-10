@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Tagless Game</span>
+  </div>
+  <h1>Add Game Without NFC Tag</h1>
+  <p class="small muted">Track a game in your library now and link an NFC sticker to it later whenever you tap an unregistered tag.</p>
+
+  <form method="post" action="/games/new" class="stack">
+    <div class="autocomplete-wrap">
+      <label for="game-name">Game Name</label>
+      <input
+        id="game-name"
+        name="name"
+        type="text"
+        placeholder="e.g. Cascadia"
+        autocomplete="off"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded="false"
+        aria-controls="game-name-suggestions"
+        required
+      >
+      <div id="game-name-suggestions" class="autocomplete-menu" role="listbox" hidden></div>
+      <p id="game-name-status" class="small muted autocomplete-status" hidden></p>
+    </div>
+    <div>
+      <label for="game-bgg-id">BGG Game ID (optional, enables BG Stats auto-select)</label>
+      <input id="game-bgg-id" name="bgg_id" type="number" inputmode="numeric" placeholder="e.g. 295947">
+    </div>
+    <div>
+      <label for="game-shelf-id">Initial Shelf (optional)</label>
+      <select id="game-shelf-id" name="shelf_id">
+        <option value="">-- Unassigned --</option>
+        {% for s in shelves %}
+        <option value="{{ s.shelf_id }}"{% if shelf_mode and shelf_mode.active_shelf_id == s.shelf_id %} selected{% endif %}>{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <label class="checkbox-row">
+      <input type="checkbox" name="highest_wins" value="true" checked>
+      <span>Highest score wins</span>
+    </label>
+    <label class="checkbox-row">
+      <input type="checkbox" name="no_points" value="true">
+      <span>Win/loss only (no numeric points)</span>
+    </label>
+    <button type="submit" class="btn btn-primary btn-block">Save Game</button>
+    <a href="/" class="btn btn-secondary btn-block">Cancel</a>
+  </form>
+</section>
+
+{% endblock %}

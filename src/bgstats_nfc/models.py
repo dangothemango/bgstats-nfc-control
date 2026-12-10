@@ -53,6 +53,7 @@ class GameRecord(BaseModel):
     shelf_id: str | None = None
     shelf_name: str | None = None
     room: str | None = None
+    image_url: str | None = None
     thumbnail_url: str | None = None
     highest_wins: bool = True
     no_points: bool = False

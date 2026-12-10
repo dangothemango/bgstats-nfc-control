@@ -165,6 +165,27 @@ class NfcRepository:
 
         return created
 
+    def delete_unregistered_tags(self, batch_id: str | None = None) -> int:
+        """Conditionally delete UNREGISTERED tags (optionally scoped to a batch)."""
+        tags = self.list_tags(batch_id=batch_id)
+        unregistered = [t for t in tags if t.status == "UNREGISTERED"]
+        deleted = 0
+        for tag in unregistered:
+            try:
+                self.table.delete_item(
+                    Key={"PK": f"TAG#{tag.tag_id}", "SK": "META"},
+                    ConditionExpression="attribute_exists(PK) AND #st = :unreg",
+                    ExpressionAttributeNames={"#st": "status"},
+                    ExpressionAttributeValues={":unreg": "UNREGISTERED"},
+                )
+                deleted += 1
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code == "ConditionalCheckFailedException":
+                    continue
+                raise
+        return deleted
+
     # ------------------------------------------------------------------
     # Games
     # ------------------------------------------------------------------

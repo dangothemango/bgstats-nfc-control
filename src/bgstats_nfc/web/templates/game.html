@@ -12,6 +12,8 @@
     {% endif %}
     {% if game.tag_id %}
     <span class="pill mono">Tag {{ game.tag_id }}</span>
+    {% else %}
+    <span class="pill">No NFC Tag</span>
     {% endif %}
     <span class="pill">Plays: {{ game.play_count }}</span>
   </div>
@@ -25,6 +27,11 @@
   {% else %}
   <p class="small muted">
     No BGG ID linked yet. Add one below so BG Stats pre-selects this game automatically.
+  </p>
+  {% endif %}
+  {% if not game.tag_id %}
+  <p class="small muted">
+    No NFC sticker attached yet. Tap any unregistered tag to link it to this game.
   </p>
   {% endif %}
 

@@ -16,8 +16,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from bgstats_nfc.config import SecretResolver, Settings
-from bgstats_nfc.models import ActionType, normalize_tag_id
+from bgstats_nfc.models import ActionType, GameRecord, normalize_tag_id
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.bgg import BggClient, BggSearchResult
 from bgstats_nfc.services.bgstats import build_add_play_url, build_bgg_game_url
 from bgstats_nfc.services.registration import RegistrationService
 from bgstats_nfc.services.sheets_sync import SheetsSyncService
@@ -69,6 +70,7 @@ def create_app(
     repo: NfcRepository | None = None,
     sheets_sync: SheetsSyncService | None = None,
     secret_resolver: SecretResolver | None = None,
+    bgg_client: BggClient | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app with injectable repo and sheets service."""
     cfg = settings or Settings()
@@ -79,12 +81,16 @@ def create_app(
         sheet_id=cfg.get_google_sheet_id(resolver),
         service_account_json=cfg.get_google_service_account_json(resolver),
     )
+    active_bgg = bgg_client or BggClient(
+        token_provider=lambda: cfg.get_bgg_api_token(resolver),
+    )
 
     app = FastAPI(title="BG Stats NFC Control", version="0.1.0")
     app.state.settings = cfg
     app.state.repo = active_repo
     app.state.sheets_sync = active_sheets
     app.state.resolver = resolver
+    app.state.bgg_client = active_bgg
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
@@ -118,6 +124,21 @@ def create_app(
 
     def _active_shelf_mode():
         return active_repo.get_shelf_mode(cfg.default_user_id)
+
+    def _ensure_game_artwork(game: GameRecord) -> GameRecord:
+        if not game.bgg_id or game.image_url:
+            return game
+        artwork = active_bgg.get_game_artwork(game.bgg_id)
+        if artwork is None or not (artwork.image_url or artwork.thumbnail_url):
+            return game
+        return active_repo.put_game(
+            game.model_copy(
+                update={
+                    "image_url": artwork.image_url or artwork.thumbnail_url,
+                    "thumbnail_url": artwork.thumbnail_url or game.thumbnail_url,
+                }
+            )
+        )
 
     # ------------------------------------------------------------------
     # Public health & device pairing
@@ -166,16 +187,27 @@ def create_app(
     def home(
         request: Request,
         shelf: str | None = Query(default=None),
+        q: str | None = Query(default=None),
     ) -> HTMLResponse:
         shelves = active_repo.list_shelves()
         games = active_repo.list_games()
         selected_shelf = _parse_optional_str(shelf)
+        search_query = _parse_optional_str(q)
         if selected_shelf == "__unassigned__":
             filtered_games = [g for g in games if not g.shelf_id]
         elif selected_shelf:
             filtered_games = [g for g in games if g.shelf_id == selected_shelf]
         else:
             filtered_games = games
+
+        if search_query:
+            q_lower = search_query.lower()
+            filtered_games = [
+                g
+                for g in filtered_games
+                if q_lower in g.name.lower()
+                or (g.bgg_id is not None and q_lower in str(g.bgg_id))
+            ]
 
         shelf_mode = _active_shelf_mode()
         return templates.TemplateResponse(
@@ -188,8 +220,44 @@ def create_app(
                 "games": filtered_games,
                 "all_games_count": len(games),
                 "selected_shelf": selected_shelf,
+                "search_query": search_query or "",
                 "now_epoch": int(time.time()),
             },
+        )
+
+    @app.get("/debug", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
+    def debug_page(
+        request: Request,
+        status: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        unregistered_tags = [t for t in active_repo.list_tags() if t.status == "UNREGISTERED"]
+        batches = sorted({t.batch_id for t in unregistered_tags if t.batch_id})
+        return templates.TemplateResponse(
+            request=request,
+            name="debug.html",
+            context={
+                "title": "Debug Tools",
+                "unregistered_count": len(unregistered_tags),
+                "batches": batches,
+                "status_message": _parse_optional_str(status),
+                "shelf_mode": _active_shelf_mode(),
+            },
+        )
+
+    @app.post("/debug/clear-unregistered-tags", dependencies=[Depends(require_owner)])
+    def debug_clear_unregistered_tags(
+        batch_id: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        clean_batch = _parse_optional_str(batch_id)
+        deleted = active_repo.delete_unregistered_tags(batch_id=clean_batch)
+        noun = "tag" if deleted == 1 else "tags"
+        if clean_batch:
+            msg = f"Cleared {deleted} unregistered {noun} from batch {clean_batch}."
+        else:
+            msg = f"Cleared {deleted} unregistered {noun}."
+        return RedirectResponse(
+            url=f"/debug?{urlencode({'status': msg})}",
+            status_code=303,
         )
 
     @app.get("/t/{tag_id}", dependencies=[Depends(require_owner)])
@@ -218,6 +286,8 @@ def create_app(
         existing_tag = active_repo.get_tag(normalized)
         shelves = active_repo.list_shelves()
         games = active_repo.list_games()
+        untagged_games = [g for g in games if not g.tag_id]
+        tagged_games = [g for g in games if g.tag_id]
         return templates.TemplateResponse(
             request=request,
             name="register.html",
@@ -228,6 +298,8 @@ def create_app(
                 "existing_tag": existing_tag,
                 "shelves": shelves,
                 "games": games,
+                "untagged_games": untagged_games,
+                "tagged_games": tagged_games,
                 "active_tab": tab if tab in {"game", "shelf", "action"} else "game",
                 "shelf_mode": _active_shelf_mode(),
             },
@@ -340,6 +412,7 @@ def create_app(
         game = active_repo.get_game(game_id)
         if game is None:
             raise HTTPException(status_code=404, detail="Game not found")
+        game = _ensure_game_artwork(game)
         shelf_record = active_repo.get_shelf(shelf) if shelf else None
         shelf_mode = _active_shelf_mode()
         return templates.TemplateResponse(
@@ -353,6 +426,7 @@ def create_app(
                 "prev_name": prev_name or "",
                 "shelf_mode": shelf_mode,
                 "bgg_url": build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
+                "background_image_url": game.image_url or game.thumbnail_url,
                 "now_epoch": int(time.time()),
             },
         )
@@ -395,6 +469,43 @@ def create_app(
         )
 
     @app.get(
+        "/games/new",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def new_game_page(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request,
+            name="new_game.html",
+            context={
+                "title": "Add Tagless Game",
+                "shelves": active_repo.list_shelves(),
+                "shelf_mode": _active_shelf_mode(),
+            },
+        )
+
+    @app.post("/games/new", dependencies=[Depends(require_owner)])
+    def new_game_submit(
+        name: str = Form(default=""),
+        bgg_id: str | None = Form(default=None),
+        shelf_id: str | None = Form(default=None),
+        highest_wins: str | None = Form(default=None),
+        no_points: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
+        try:
+            game = _registration().create_game(
+                name=name,
+                bgg_id=parsed_bgg_id,
+                shelf_id=_parse_optional_str(shelf_id),
+                highest_wins=highest_wins is not None,
+                no_points=no_points is not None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url=f"/games/{game.game_id}", status_code=303)
+
+    @app.get(
         "/games/{game_id}",
         response_class=HTMLResponse,
         dependencies=[Depends(require_owner)],
@@ -403,6 +514,7 @@ def create_app(
         game = active_repo.get_game(game_id)
         if game is None:
             raise HTTPException(status_code=404, detail="Game not found")
+        game = _ensure_game_artwork(game)
         shelves = active_repo.list_shelves()
         bgstats_universal = build_add_play_url(
             bgg_id=game.bgg_id,
@@ -424,6 +536,7 @@ def create_app(
                 "bgstats_universal_url": bgstats_universal,
                 "bgstats_scheme_url": bgstats_scheme,
                 "bgg_url": build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
+                "background_image_url": game.image_url or game.thumbnail_url,
                 "shelf_mode": _active_shelf_mode(),
             },
         )
@@ -477,16 +590,16 @@ def create_app(
             raise HTTPException(status_code=400, detail="Game name cannot be empty.")
 
         parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
-        active_repo.put_game(
-            game.model_copy(
-                update={
-                    "name": clean_name,
-                    "bgg_id": parsed_bgg_id,
-                    "highest_wins": highest_wins is not None,
-                    "no_points": no_points is not None,
-                }
-            )
-        )
+        update_fields: dict[str, Any] = {
+            "name": clean_name,
+            "bgg_id": parsed_bgg_id,
+            "highest_wins": highest_wins is not None,
+            "no_points": no_points is not None,
+        }
+        if parsed_bgg_id != game.bgg_id:
+            update_fields["image_url"] = None
+            update_fields["thumbnail_url"] = None
+        active_repo.put_game(game.model_copy(update=update_fields))
         return RedirectResponse(url=f"/games/{game_id}", status_code=303)
 
     @app.get(
@@ -502,7 +615,46 @@ def create_app(
         selected_batch = _parse_optional_str(batch_id)
         all_tags = active_repo.list_tags(batch_id=selected_batch)
         unregistered_tags = [t for t in all_tags if t.status == "UNREGISTERED"]
-        tag_items = [{"tag": t, "url": _tag_url(t.tag_id)} for t in all_tags[:50]]
+        recent_tags = all_tags[:50]
+
+        has_game_tags = any(
+            t.status == "REGISTERED" and t.tag_type == "GAME" and t.entity_id
+            for t in recent_tags
+        )
+        has_shelf_tags = any(
+            t.status == "REGISTERED" and t.tag_type == "SHELF" and t.entity_id
+            for t in recent_tags
+        )
+        games_by_id = (
+            {g.game_id: g for g in active_repo.list_games()} if has_game_tags else {}
+        )
+        shelves_by_id = (
+            {s.shelf_id: s for s in active_repo.list_shelves()} if has_shelf_tags else {}
+        )
+
+        tag_items: list[dict[str, Any]] = []
+        for t in recent_tags:
+            entity_name: str | None = None
+            entity_url: str | None = None
+            if t.status == "REGISTERED":
+                if t.tag_type == "GAME" and t.entity_id and t.entity_id in games_by_id:
+                    entity_name = games_by_id[t.entity_id].name
+                    entity_url = f"/games/{t.entity_id}"
+                elif t.tag_type == "SHELF" and t.entity_id and t.entity_id in shelves_by_id:
+                    entity_name = shelves_by_id[t.entity_id].name
+                    entity_url = f"/view/shelf/{t.entity_id}"
+                elif t.tag_type == "ACTION" and t.action_type:
+                    entity_name = t.action_type
+                    entity_url = f"/view/action/{t.action_type}"
+            tag_items.append(
+                {
+                    "tag": t,
+                    "url": _tag_url(t.tag_id),
+                    "entity_name": entity_name,
+                    "entity_url": entity_url,
+                }
+            )
+
         unregistered_urls = [_tag_url(t.tag_id) for t in unregistered_tags]
         return templates.TemplateResponse(
             request=request,
@@ -577,6 +729,67 @@ def create_app(
     @app.get("/api/games", dependencies=[Depends(require_owner)])
     def api_list_games() -> dict[str, Any]:
         return {"games": [g.model_dump() for g in active_repo.list_games()]}
+
+    @app.get("/api/bgg/search", dependencies=[Depends(require_owner)])
+    def api_bgg_search(
+        q: str = Query(default=""),
+        limit: int = Query(default=10, ge=1, le=25),
+    ) -> dict[str, Any]:
+        clean = q.strip()
+        if len(clean) < 2:
+            return {"query": clean, "results": [], "warning": None}
+
+        bgg_resp = active_bgg.search_games(clean, limit=limit)
+        q_lower = clean.lower()
+        local_matches = [
+            g for g in active_repo.list_games() if q_lower in g.name.lower()
+        ]
+        untagged_matches = [g for g in local_matches if not g.tag_id]
+        tagged_matches = [g for g in local_matches if g.tag_id]
+
+        results: list[BggSearchResult] = []
+        seen_bgg_ids: set[int] = set()
+        seen_names: set[str] = set()
+
+        def _append_local(game: GameRecord, *, has_tag: bool) -> None:
+            if game.bgg_id is not None and game.bgg_id in seen_bgg_ids:
+                return
+            if game.bgg_id is None and game.name.lower() in seen_names:
+                return
+            if game.bgg_id is not None:
+                seen_bgg_ids.add(game.bgg_id)
+            seen_names.add(game.name.lower())
+            results.append(
+                BggSearchResult(
+                    bgg_id=game.bgg_id,
+                    name=game.name,
+                    source="library",
+                    game_id=game.game_id,
+                    has_tag=has_tag,
+                )
+            )
+
+        for game in untagged_matches:
+            _append_local(game, has_tag=False)
+
+        for bgg_item in bgg_resp.results:
+            if bgg_item.bgg_id is not None and bgg_item.bgg_id in seen_bgg_ids:
+                continue
+            if bgg_item.bgg_id is None and bgg_item.name.lower() in seen_names:
+                continue
+            if bgg_item.bgg_id is not None:
+                seen_bgg_ids.add(bgg_item.bgg_id)
+            seen_names.add(bgg_item.name.lower())
+            results.append(bgg_item)
+
+        for game in tagged_matches:
+            _append_local(game, has_tag=True)
+
+        return {
+            "query": clean,
+            "results": [r.model_dump() for r in results[:limit]],
+            "warning": bgg_resp.warning,
+        }
 
     @app.get("/api/shelves", dependencies=[Depends(require_owner)])
     def api_list_shelves() -> dict[str, Any]:

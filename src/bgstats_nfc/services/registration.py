@@ -21,6 +21,39 @@ class RegistrationService:
     def __init__(self, repo: NfcRepository) -> None:
         self.repo = repo
 
+    def create_game(
+        self,
+        *,
+        name: str,
+        bgg_id: int | None = None,
+        shelf_id: str | None = None,
+        highest_wins: bool = True,
+        no_points: bool = False,
+    ) -> GameRecord:
+        """Create a tagless GameRecord in the catalog (without binding an NFC tag)."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Game name is required.")
+        shelf = self.repo.get_shelf(shelf_id) if shelf_id else None
+        now = utc_now_iso()
+        game_id = uuid.uuid4().hex[:12]
+        return self.repo.put_game(
+            GameRecord(
+                game_id=game_id,
+                name=clean_name,
+                tag_id=None,
+                bgg_id=bgg_id,
+                shelf_id=shelf.shelf_id if shelf else None,
+                shelf_name=shelf.name if shelf else None,
+                room=shelf.room if shelf else None,
+                highest_wins=highest_wins,
+                no_points=no_points,
+                source_game_id=str(uuid.uuid4()),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
     def register_game_tag(
         self,
         raw_tag_id: str,
@@ -41,7 +74,14 @@ class RegistrationService:
             game = self.repo.get_game(existing_game_id)
             if game is None:
                 raise ValueError(f"Game not found: {existing_game_id}")
-            game = self.repo.put_game(game.model_copy(update={"tag_id": tag_id}))
+            updates: dict[str, object] = {"tag_id": tag_id}
+            if game.shelf_id is None and shelf_id:
+                shelf = self.repo.get_shelf(shelf_id)
+                if shelf is not None:
+                    updates["shelf_id"] = shelf.shelf_id
+                    updates["shelf_name"] = shelf.name
+                    updates["room"] = shelf.room
+            game = self.repo.put_game(game.model_copy(update=updates))
         else:
             clean_name = name.strip()
             if not clean_name:

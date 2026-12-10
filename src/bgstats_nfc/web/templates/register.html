@@ -17,9 +17,26 @@
 
   <div class="tab-panel {% if active_tab == 'game' %}active{% endif %}" data-tab-panel="game">
     <form method="post" action="/register/{{ tag_id }}/game" class="stack">
-      <div>
+      {% if untagged_games %}
+      <p class="small muted" style="margin: 0;">
+        You have {{ untagged_games | length }} tagless game{% if untagged_games | length != 1 %}s{% endif %} — search by name or pick one below to connect this sticker.
+      </p>
+      {% endif %}
+      <div class="autocomplete-wrap">
         <label for="game-name">Game Name</label>
-        <input id="game-name" name="name" type="text" placeholder="e.g. Cascadia" autocomplete="off">
+        <input
+          id="game-name"
+          name="name"
+          type="text"
+          placeholder="e.g. Cascadia"
+          autocomplete="off"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="false"
+          aria-controls="game-name-suggestions"
+        >
+        <div id="game-name-suggestions" class="autocomplete-menu" role="listbox" hidden></div>
+        <p id="game-name-status" class="small muted autocomplete-status" hidden></p>
       </div>
       <div>
         <label for="game-bgg-id">BGG Game ID (optional, enables BG Stats auto-select)</label>
@@ -30,7 +47,7 @@
         <select id="game-shelf-id" name="shelf_id">
           <option value="">-- Unassigned --</option>
           {% for s in shelves %}
-          <option value="{{ s.shelf_id }}">{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
+          <option value="{{ s.shelf_id }}"{% if shelf_mode and shelf_mode.active_shelf_id == s.shelf_id %} selected{% endif %}>{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
           {% endfor %}
         </select>
       </div>
@@ -39,9 +56,20 @@
         <label for="existing-game-id">Or Attach to Existing Game (overrides fields above)</label>
         <select id="existing-game-id" name="existing_game_id">
           <option value="">-- Create New Game --</option>
-          {% for g in games %}
-          <option value="{{ g.game_id }}">{{ g.name }}{% if g.tag_id %} (currently {{ g.tag_id }}){% endif %}</option>
-          {% endfor %}
+          {% if untagged_games %}
+          <optgroup label="Games Without an NFC Tag">
+            {% for g in untagged_games %}
+            <option value="{{ g.game_id }}">{{ g.name }}</option>
+            {% endfor %}
+          </optgroup>
+          {% endif %}
+          {% if tagged_games %}
+          <optgroup label="Already Tagged Games">
+            {% for g in tagged_games %}
+            <option value="{{ g.game_id }}">{{ g.name }} (currently {{ g.tag_id }})</option>
+            {% endfor %}
+          </optgroup>
+          {% endif %}
         </select>
       </div>
       {% endif %}

@@ -88,3 +88,35 @@ def test_shelf_mode_ttl_enforced_in_python(repo: NfcRepository) -> None:
     assert repo.get_shelf_mode("owner", now_epoch=999) is not None
     assert repo.get_shelf_mode("owner", now_epoch=1000) is None
     assert repo.get_shelf_mode("owner", now_epoch=1500) is None
+
+
+def test_delete_unregistered_tags_preserves_registered_and_supports_batch_filter(
+    repo: NfcRepository,
+) -> None:
+    repo.upsert_tag(TagRecord(tag_id="unreg001", status="UNREGISTERED", batch_id="b1"))
+    repo.upsert_tag(TagRecord(tag_id="unreg002", status="UNREGISTERED", batch_id="b1"))
+    repo.upsert_tag(TagRecord(tag_id="unreg003", status="UNREGISTERED", batch_id="b2"))
+    repo.upsert_tag(
+        TagRecord(
+            tag_id="reg00001",
+            status="REGISTERED",
+            tag_type="GAME",
+            entity_id="gm1",
+            batch_id="b1",
+        )
+    )
+
+    # Clear only batch b1 unregistered tags -> deletes 2, leaves b2 and reg00001
+    deleted_b1 = repo.delete_unregistered_tags(batch_id="b1")
+    assert deleted_b1 == 2
+    assert repo.get_tag("unreg001") is None
+    assert repo.get_tag("unreg002") is None
+    assert repo.get_tag("unreg003") is not None
+    assert repo.get_tag("reg00001") is not None
+
+    # Clear all remaining unregistered tags -> deletes 1, still preserves reg00001
+    deleted_all = repo.delete_unregistered_tags()
+    assert deleted_all == 1
+    assert repo.get_tag("unreg003") is None
+    assert repo.get_tag("reg00001") is not None
+    assert repo.delete_unregistered_tags() == 0

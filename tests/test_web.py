@@ -9,11 +9,16 @@ from fastapi.testclient import TestClient
 
 from bgstats_nfc.config import SecretResolver, Settings
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.bgg import BggClient
 from bgstats_nfc.services.sheets_sync import SheetsSyncService
 from bgstats_nfc.web.app import create_app
 
 
-def _make_client(repo: NfcRepository, token: str = "test-secret-token") -> TestClient:
+def _make_client(
+    repo: NfcRepository,
+    token: str = "test-secret-token",
+    bgg_client: BggClient | None = None,
+) -> TestClient:
     settings = Settings(
         table_name="unused-in-test",
         base_url="https://nfc.dangorman.io",
@@ -21,7 +26,13 @@ def _make_client(repo: NfcRepository, token: str = "test-secret-token") -> TestC
         cookie_secure=False,
     )
     sheets = SheetsSyncService(repo=repo)
-    app = create_app(settings=settings, repo=repo, sheets_sync=sheets)
+    active_bgg = bgg_client or BggClient(fetcher=lambda _u, _h, _t: b"<items/>")
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        sheets_sync=sheets,
+        bgg_client=active_bgg,
+    )
     return TestClient(app)
 
 
@@ -198,3 +209,552 @@ def test_secret_resolver_caches_and_handles_missing() -> None:
     assert settings.get_owner_api_token(resolver) == "ssm-owner-secret"
     assert settings.get_google_sheet_id(resolver) is None
     assert mock_ssm.get_parameter.call_count == 2
+
+
+def test_register_page_auto_populates_initial_shelf_during_shelf_mode(
+    repo: NfcRepository,
+) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    r_s1 = client.post(
+        "/register/sh000001/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    assert r_s1.status_code == 303
+    shelf_a_id = r_s1.headers["location"].split("/")[-1]
+
+    r_s2 = client.post(
+        "/register/sh000002/shelf",
+        data={"name": "Kallax B2", "room": "Den"},
+        follow_redirects=False,
+    )
+    assert r_s2.status_code == 303
+    shelf_b_id = r_s2.headers["location"].split("/")[-1]
+
+    def _select_block(html: str, select_id: str) -> str:
+        marker = f'<select id="{select_id}"'
+        start = html.index(marker)
+        end = html.index("</select>", start)
+        return html[start:end]
+
+    # 1. Shelf Mode inactive -> neither shelf option is selected in #game-shelf-id
+    r_inactive = client.get("/register/newgame1")
+    assert r_inactive.status_code == 200
+    game_select = _select_block(r_inactive.text, "game-shelf-id")
+    assert f'<option value="{shelf_a_id}" selected>' not in game_select
+    assert f'<option value="{shelf_b_id}" selected>' not in game_select
+
+    # 2. Tap sh000001 -> enter Shelf Mode for Kallax A1
+    r_tap_a = client.get("/t/sh000001", follow_redirects=False)
+    assert r_tap_a.status_code == 303
+    assert "status=active" in r_tap_a.headers["location"]
+
+    r_active_a = client.get("/register/newgame1")
+    assert r_active_a.status_code == 200
+    game_select_a = _select_block(r_active_a.text, "game-shelf-id")
+    existing_select_a = _select_block(r_active_a.text, "existing-shelf-id")
+    assert f'<option value="{shelf_a_id}" selected>' in game_select_a
+    assert f'<option value="{shelf_b_id}" selected>' not in game_select_a
+    assert " selected" not in existing_select_a
+
+    # 3. Tap sh000002 -> switch Shelf Mode to Kallax B2
+    r_tap_b = client.get("/t/sh000002", follow_redirects=False)
+    assert r_tap_b.status_code == 303
+    assert "status=active" in r_tap_b.headers["location"]
+
+    r_active_b = client.get("/register/newgame1")
+    assert r_active_b.status_code == 200
+    game_select_b = _select_block(r_active_b.text, "game-shelf-id")
+    assert f'<option value="{shelf_b_id}" selected>' in game_select_b
+    assert f'<option value="{shelf_a_id}" selected>' not in game_select_b
+
+    # 4. Tap sh000002 again -> exit Shelf Mode
+    r_exit = client.get("/t/sh000002", follow_redirects=False)
+    assert r_exit.status_code == 303
+    assert "status=ended" in r_exit.headers["location"]
+
+    r_ended = client.get("/register/newgame1")
+    assert r_ended.status_code == 200
+    game_select_ended = _select_block(r_ended.text, "game-shelf-id")
+    assert f'<option value="{shelf_a_id}" selected>' not in game_select_ended
+    assert f'<option value="{shelf_b_id}" selected>' not in game_select_ended
+
+
+def test_admin_provision_shows_registered_entity_names(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    r_prov = client.post(
+        "/admin/provision",
+        data={"count": "3", "batch_id": "pack-names"},
+        follow_redirects=False,
+    )
+    assert r_prov.status_code == 303
+
+    r_csv = client.get("/admin/provision/export.csv?batch_id=pack-names")
+    assert r_csv.status_code == 200
+    lines = r_csv.text.strip().splitlines()
+    assert len(lines) == 4
+    game_tag_id = lines[1].split(",")[0]
+    shelf_tag_id = lines[2].split(",")[0]
+    unreg_tag_id = lines[3].split(",")[0]
+
+    r_reg_game = client.post(
+        f"/register/{game_tag_id}/game",
+        data={"name": "Cascadia"},
+        follow_redirects=False,
+    )
+    assert r_reg_game.status_code == 303
+    game_id = r_reg_game.headers["location"].split("/")[-1]
+
+    r_reg_shelf = client.post(
+        f"/register/{shelf_tag_id}/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    assert r_reg_shelf.status_code == 303
+    shelf_id = r_reg_shelf.headers["location"].split("/")[-1]
+
+    r_page = client.get("/admin/provision?batch_id=pack-names")
+    assert r_page.status_code == 200
+    html = r_page.text
+
+    assert "Cascadia" in html
+    assert f'href="/games/{game_id}"' in html
+    assert game_tag_id in html
+
+    assert "Kallax A1" in html
+    assert f'href="/view/shelf/{shelf_id}"' in html
+    assert shelf_tag_id in html
+
+    assert unreg_tag_id in html
+    assert "UNREGISTERED" in html
+    assert 'id="stepper-copy-btn"' in html
+    assert ">Copy<" in html
+    assert 'id="stepper-done-btn"' in html
+    assert "Done &amp; Next" in html
+    assert 'id="stepper-next-btn"' in html
+    assert ">Skip<" in html
+    assert 'id="stepper-status"' in html
+    assert "Copy &amp; Next" not in html
+
+
+def test_home_game_search_and_shelf_filter(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    r_s1 = client.post(
+        "/register/sh000001/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    assert r_s1.status_code == 303
+    shelf_a_id = r_s1.headers["location"].split("/")[-1]
+
+    r_s2 = client.post(
+        "/register/sh000002/shelf",
+        data={"name": "Kallax B2", "room": "Den"},
+        follow_redirects=False,
+    )
+    assert r_s2.status_code == 303
+    shelf_b_id = r_s2.headers["location"].split("/")[-1]
+
+    client.post(
+        "/register/gm000001/game",
+        data={"name": "Cascadia", "bgg_id": "295947", "shelf_id": shelf_a_id},
+        follow_redirects=False,
+    )
+    client.post(
+        "/register/gm000002/game",
+        data={"name": "Wingspan", "bgg_id": "266192", "shelf_id": shelf_a_id},
+        follow_redirects=False,
+    )
+    client.post(
+        "/register/gm000003/game",
+        data={"name": "Castle Combo", "bgg_id": "416851", "shelf_id": shelf_b_id},
+        follow_redirects=False,
+    )
+
+    # 1. GET / shows all 3 games and search input without Clear link
+    r_all = client.get("/")
+    assert r_all.status_code == 200
+    assert 'id="game-search-input"' in r_all.text
+    assert 'id="game-search-clear"' not in r_all.text
+    assert "Cascadia" in r_all.text
+    assert "Wingspan" in r_all.text
+    assert "Castle Combo" in r_all.text
+
+    # 2. GET /?q=cas matches Cascadia and Castle Combo across shelves, preserves q in pills
+    r_q = client.get("/?q=cas")
+    assert r_q.status_code == 200
+    assert "Cascadia" in r_q.text
+    assert "Castle Combo" in r_q.text
+    assert "Wingspan" not in r_q.text
+    assert "2 / 3" in r_q.text
+    assert 'id="game-search-clear"' in r_q.text
+    assert f'href="/?shelf={shelf_a_id}&amp;q=cas"' in r_q.text
+
+    # 3. GET /?q=cas&shelf=shelf_a_id combines search + shelf filter
+    r_q_shelf = client.get(f"/?q=cas&shelf={shelf_a_id}")
+    assert r_q_shelf.status_code == 200
+    assert "Cascadia" in r_q_shelf.text
+    assert "Castle Combo" not in r_q_shelf.text
+    assert "Wingspan" not in r_q_shelf.text
+    assert "1 / 3" in r_q_shelf.text
+    assert f'<input type="hidden" name="shelf" value="{shelf_a_id}">' in r_q_shelf.text
+    assert f'id="game-search-clear" href="/?shelf={shelf_a_id}"' in r_q_shelf.text
+
+    # 4. GET /?q=266192 matches by BGG ID
+    r_bgg = client.get("/?q=266192")
+    assert r_bgg.status_code == 200
+    assert "Wingspan" in r_bgg.text
+    assert "Cascadia" not in r_bgg.text
+    assert "Castle Combo" not in r_bgg.text
+
+    # 5. GET /?q=nonexistent shows 0 / 3 and empty state
+    r_none = client.get("/?q=nonexistent")
+    assert r_none.status_code == 200
+    assert "0 / 3" in r_none.text
+    assert "No games match" in r_none.text
+
+
+def test_register_page_autocomplete_and_bgg_search_api(repo: NfcRepository) -> None:
+    bgg_calls: list[str] = []
+
+    def _stub_fetcher(url: str, _headers: dict[str, str], _timeout: float) -> bytes:
+        bgg_calls.append(url)
+        return b"""<?xml version="1.0" encoding="utf-8"?>
+        <items total="2">
+          <item type="boardgame" id="295947">
+            <name type="primary" value="Cascadia"/>
+            <yearpublished value="2021"/>
+          </item>
+          <item type="boardgameexpansion" id="365224">
+            <name type="primary" value="Cascadia: Landmarks"/>
+            <yearpublished value="2022"/>
+          </item>
+        </items>
+        """
+
+    bgg = BggClient(api_token="stub-token", fetcher=_stub_fetcher)
+    client = _make_client(repo, bgg_client=bgg)
+
+    # Unauthenticated /api/bgg/search returns 401
+    assert client.get("/api/bgg/search?q=cascadia").status_code == 401
+
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Register local games: Cascadia (same BGG ID as stub) + Castle Combo (library-only match)
+    client.post(
+        "/register/gm000001/game",
+        data={"name": "Cascadia", "bgg_id": "295947"},
+        follow_redirects=False,
+    )
+    client.post(
+        "/register/gm000002/game",
+        data={"name": "Castle Combo", "bgg_id": "416851"},
+        follow_redirects=False,
+    )
+
+    # Query < 2 chars returns empty results without calling BGG
+    r_short = client.get("/api/bgg/search?q=c")
+    assert r_short.status_code == 200
+    assert r_short.json() == {"query": "c", "results": [], "warning": None}
+    assert len(bgg_calls) == 0
+
+    # Query >= 2 chars merges BGG results with local library games, deduplicated by BGG ID
+    r_search = client.get("/api/bgg/search?q=cas")
+    assert r_search.status_code == 200
+    payload = r_search.json()
+    assert payload["query"] == "cas"
+    assert payload["warning"] is None
+    assert len(bgg_calls) == 1
+
+    results = payload["results"]
+    assert [r["bgg_id"] for r in results] == [295947, 365224, 416851]
+    assert results[0]["source"] == "bgg"
+    assert results[2]["name"] == "Castle Combo"
+    assert results[2]["source"] == "library"
+
+    # Register page includes autocomplete markup and BGG ID field
+    r_reg = client.get("/register/newtag01")
+    assert r_reg.status_code == 200
+    assert 'aria-controls="game-name-suggestions"' in r_reg.text
+    assert 'id="game-name-suggestions"' in r_reg.text
+    assert 'id="game-name-status"' in r_reg.text
+    assert 'id="game-bgg-id"' in r_reg.text
+
+
+def test_game_tap_fetches_caches_and_renders_cover_art_background(
+    repo: NfcRepository,
+) -> None:
+    thing_calls: list[str] = []
+    art_295947 = "https://cf.geekdo-images.com/original/pic5100691.jpg"
+    thumb_295947 = "https://cf.geekdo-images.com/thumb/pic5100691.jpg"
+    art_266192 = "https://cf.geekdo-images.com/original/pic4458123.jpg"
+    thumb_266192 = "https://cf.geekdo-images.com/thumb/pic4458123.jpg"
+
+    def _stub_fetcher(url: str, _headers: dict[str, str], _timeout: float) -> bytes:
+        thing_calls.append(url)
+        if "id=295947" in url:
+            return f"""<?xml version="1.0" encoding="utf-8"?>
+            <items>
+              <item type="boardgame" id="295947">
+                <thumbnail>{thumb_295947}</thumbnail>
+                <image>{art_295947}</image>
+              </item>
+            </items>
+            """.encode()
+        if "id=266192" in url:
+            return f"""<?xml version="1.0" encoding="utf-8"?>
+            <items>
+              <item type="boardgame" id="266192">
+                <thumbnail>{thumb_266192}</thumbnail>
+                <image>{art_266192}</image>
+              </item>
+            </items>
+            """.encode()
+        return b"<items/>"
+
+    bgg = BggClient(api_token="stub-token", fetcher=_stub_fetcher)
+    client = _make_client(repo, bgg_client=bgg)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Register shelf and two games (one with BGG ID, one without)
+    client.post(
+        "/register/sh000001/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    r_g1 = client.post(
+        "/register/gm000001/game",
+        data={"name": "Cascadia", "bgg_id": "295947"},
+        follow_redirects=False,
+    )
+    assert r_g1.status_code == 303
+    game1_id = r_g1.headers["location"].split("/")[-1]
+
+    r_g2 = client.post(
+        "/register/gm000002/game",
+        data={"name": "No BGG Game"},
+        follow_redirects=False,
+    )
+    assert r_g2.status_code == 303
+    game2_id = r_g2.headers["location"].split("/")[-1]
+
+    # 1. Tap/open Cascadia -> fetches artwork once, stores on GameRecord, renders background
+    r_open1 = client.get(f"/games/{game1_id}")
+    assert r_open1.status_code == 200
+    assert 'class="has-cover-bg"' in r_open1.text
+    assert 'class="cover-bg-image"' in r_open1.text
+    assert art_295947 in r_open1.text
+    assert len(thing_calls) == 1
+
+    stored1 = repo.get_game(game1_id)
+    assert stored1 is not None
+    assert stored1.image_url == art_295947
+    assert stored1.thumbnail_url == thumb_295947
+
+    # 2. Re-open Cascadia -> uses DynamoDB cached image_url, no second BGG fetch
+    r_open2 = client.get(f"/games/{game1_id}")
+    assert r_open2.status_code == 200
+    assert art_295947 in r_open2.text
+    assert len(thing_calls) == 1
+
+    # 3. Enter Shelf Mode and tap gm000001 -> /view/shelved/{id} also renders cover background
+    client.get("/t/sh000001", follow_redirects=False)
+    r_shelve_redir = client.get("/t/gm000001", follow_redirects=False)
+    assert r_shelve_redir.status_code == 303
+    r_shelved = client.get(r_shelve_redir.headers["location"])
+    assert r_shelved.status_code == 200
+    assert 'class="has-cover-bg"' in r_shelved.text
+    assert art_295947 in r_shelved.text
+    assert len(thing_calls) == 1
+
+    # 4. Edit Cascadia to change bgg_id -> invalidates cached artwork and fetches new art
+    r_edit = client.post(
+        f"/games/{game1_id}/edit",
+        data={"name": "Cascadia", "bgg_id": "266192", "highest_wins": "true"},
+        follow_redirects=False,
+    )
+    assert r_edit.status_code == 303
+    r_open_new = client.get(f"/games/{game1_id}")
+    assert r_open_new.status_code == 200
+    assert art_266192 in r_open_new.text
+    assert art_295947 not in r_open_new.text
+    assert len(thing_calls) == 2
+
+    # 5. Game without BGG ID -> no cover background rendered
+    r_no_bgg = client.get(f"/games/{game2_id}")
+    assert r_no_bgg.status_code == 200
+    assert "has-cover-bg" not in r_no_bgg.text
+    assert "cover-bg-layer" not in r_no_bgg.text
+
+
+def test_debug_page_hosts_manual_tap_simulator(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+
+    assert client.get("/debug").status_code == 401
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "Test a Tag URL" not in r_home.text
+    assert 'id="manual-tap-form"' not in r_home.text
+    assert 'href="/debug"' in r_home.text
+
+    r_debug = client.get("/debug")
+    assert r_debug.status_code == 200
+    assert "Test a Tag URL" in r_debug.text
+    assert 'id="manual-tap-form"' in r_debug.text
+
+
+def test_debug_clear_unregistered_tags(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+
+    # Unauthenticated POST returns 401
+    assert client.post("/debug/clear-unregistered-tags").status_code == 401
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Provision two batches, register one tag from batch-a
+    client.post("/admin/provision", data={"count": "2", "batch_id": "batch-a"})
+    client.post("/admin/provision", data={"count": "2", "batch_id": "batch-b"})
+    csv_a = client.get("/admin/provision/export.csv?batch_id=batch-a").text.strip().splitlines()
+    reg_tag_id = csv_a[1].split(",")[0]
+    unreg_a_id = csv_a[2].split(",")[0]
+    client.post(f"/register/{reg_tag_id}/game", data={"name": "Cascadia"}, follow_redirects=False)
+
+    # /debug shows 3 unregistered tags and both batches
+    r_debug = client.get("/debug")
+    assert r_debug.status_code == 200
+    assert "<strong>3</strong> unregistered tags" in r_debug.text
+    assert '<option value="batch-a">batch-a</option>' in r_debug.text
+    assert '<option value="batch-b">batch-b</option>' in r_debug.text
+
+    # Clear only batch-a -> removes 1 unregistered tag, preserves reg_tag_id and batch-b
+    r_clear_a = client.post(
+        "/debug/clear-unregistered-tags",
+        data={"batch_id": "batch-a"},
+        follow_redirects=False,
+    )
+    assert r_clear_a.status_code == 303
+    assert r_clear_a.headers["location"].startswith("/debug?status=")
+    r_after_a = client.get(r_clear_a.headers["location"])
+    assert r_after_a.status_code == 200
+    assert "Cleared 1 unregistered tag from batch batch-a." in r_after_a.text
+    assert "<strong>2</strong> unregistered tags" in r_after_a.text
+    assert repo.get_tag(unreg_a_id) is None
+    assert repo.get_tag(reg_tag_id) is not None
+
+    # Clear all remaining unregistered tags
+    r_clear_all = client.post(
+        "/debug/clear-unregistered-tags",
+        data={"batch_id": ""},
+        follow_redirects=False,
+    )
+    assert r_clear_all.status_code == 303
+    r_after_all = client.get(r_clear_all.headers["location"])
+    assert r_after_all.status_code == 200
+    assert "Cleared 2 unregistered tags." in r_after_all.text
+    assert "<strong>0</strong> unregistered tags" in r_after_all.text
+    assert repo.get_tag(reg_tag_id) is not None
+
+
+def test_create_tagless_game_and_connect_unregistered_tag(repo: NfcRepository) -> None:
+    def _stub_fetcher(url: str, _headers: dict[str, str], _timeout: float) -> bytes:
+        if "xmlapi2/search" in url:
+            return b"""<?xml version="1.0" encoding="utf-8"?>
+            <items total="1">
+              <item type="boardgame" id="342942">
+                <name type="primary" value="Ark Nova"/>
+                <yearpublished value="2021"/>
+              </item>
+            </items>
+            """
+        return b"<items/>"
+
+    bgg = BggClient(api_token="stub-token", fetcher=_stub_fetcher)
+    client = _make_client(repo, bgg_client=bgg)
+
+    # Unauthenticated /games/new returns 401
+    assert client.get("/games/new").status_code == 401
+    assert client.post("/games/new", data={"name": "Ark Nova"}).status_code == 401
+
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Home screen links to /games/new
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert 'href="/games/new"' in r_home.text
+
+    # Register shelf & enter Shelf Mode -> /games/new pre-selects shelf & has autocomplete
+    r_shelf = client.post(
+        "/register/sh000001/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    assert r_shelf.status_code == 303
+    shelf_id = r_shelf.headers["location"].split("/")[-1]
+    client.get("/t/sh000001", follow_redirects=False)
+
+    r_new_page = client.get("/games/new")
+    assert r_new_page.status_code == 200
+    assert 'id="game-name-suggestions"' in r_new_page.text
+    assert f'<option value="{shelf_id}" selected>' in r_new_page.text
+
+    # Exit Shelf Mode and create tagless game "Ark Nova" (unassigned shelf)
+    client.get("/t/sh000001", follow_redirects=False)
+    r_create = client.post(
+        "/games/new",
+        data={"name": "Ark Nova", "bgg_id": "342942", "shelf_id": "", "highest_wins": "true"},
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    game_id = r_create.headers["location"].split("/")[-1]
+
+    created = repo.get_game(game_id)
+    assert created is not None
+    assert created.tag_id is None
+    assert created.bgg_id == 342942
+    assert created.shelf_id is None
+
+    r_game = client.get(f"/games/{game_id}")
+    assert r_game.status_code == 200
+    assert "No NFC Tag" in r_game.text
+
+    # /api/bgg/search surfaces tagless local game first and deduplicates BGG 342942
+    r_search = client.get("/api/bgg/search?q=ark")
+    assert r_search.status_code == 200
+    results = r_search.json()["results"]
+    assert len(results) == 1
+    assert results[0]["name"] == "Ark Nova"
+    assert results[0]["source"] == "library"
+    assert results[0]["game_id"] == game_id
+    assert results[0]["has_tag"] is False
+
+    # Unregistered tag page lists "Ark Nova" under Games Without an NFC Tag
+    r_reg_page = client.get("/register/newtag99")
+    assert r_reg_page.status_code == 200
+    assert 'label="Games Without an NFC Tag"' in r_reg_page.text
+    assert f'<option value="{game_id}">Ark Nova</option>' in r_reg_page.text
+
+    # Connecting the tag attaches tag_id (and shelf_id when unset) without duplicating game
+    r_connect = client.post(
+        "/register/newtag99/game",
+        data={"existing_game_id": game_id, "shelf_id": shelf_id},
+        follow_redirects=False,
+    )
+    assert r_connect.status_code == 303
+    assert r_connect.headers["location"] == f"/games/{game_id}"
+
+    updated = repo.get_game(game_id)
+    assert updated is not None
+    assert updated.tag_id == "newtag99"
+    assert updated.shelf_id == shelf_id
+    assert len(repo.list_games()) == 1
+
+    r_tap = client.get("/t/newtag99", follow_redirects=False)
+    assert r_tap.status_code == 303
+    assert r_tap.headers["location"] == f"/games/{game_id}"

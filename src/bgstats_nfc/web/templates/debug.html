@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if status_message %}
+<section class="card card-highlight-success">
+  <strong>Debug:</strong> {{ status_message }}
+</section>
+{% endif %}
+
+<section class="card">
+  <h1>Debug Tools</h1>
+  <h2 style="margin-top: 8px;">Test a Tag URL</h2>
+  <p class="small muted">Enter an 8-char tag ID (or paste a full <span class="mono">/t/...</span> URL) to simulate an iPhone NFC tap.</p>
+  <form id="manual-tap-form" class="row">
+    <input id="manual-tag-input" type="text" placeholder="e.g. demo0001 or k7m2x9p4" autocomplete="off" autocapitalize="none">
+    <button type="submit" class="btn btn-primary">Simulate Tap</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Tag Cleanup</h2>
+  <p class="small muted">
+    Currently <strong>{{ unregistered_count }}</strong> unregistered tag{% if unregistered_count != 1 %}s{% endif %} stored. Registered tags are untouched.
+  </p>
+  <form
+    method="post"
+    action="/debug/clear-unregistered-tags"
+    class="stack"
+    data-confirm="Delete all selected unregistered tags? Registered tags will not be affected."
+  >
+    {% if batches %}
+    <div>
+      <label for="clear-batch-id">Batch Scope (optional)</label>
+      <select id="clear-batch-id" name="batch_id">
+        <option value="">-- All Batches --</option>
+        {% for b in batches %}
+        <option value="{{ b }}">{{ b }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
+    <button
+      type="submit"
+      class="btn btn-danger btn-block"
+      {% if unregistered_count == 0 %}disabled{% endif %}
+    >Clear Unregistered Tags</button>
+  </form>
+</section>
+
+<div class="stack">
+  <a href="/" class="btn btn-secondary btn-block">Back to Home</a>
+</div>
+
+{% endblock %}
