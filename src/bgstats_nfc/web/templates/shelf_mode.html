@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if status == "ended" %}
+<section class="card card-highlight-success">
+  <div class="pill-row">
+    <span class="pill pill-success">Shelf Mode Ended</span>
+  </div>
+  <h1>Finished Shelving on {{ shelf.name }}</h1>
+  <p>Assigned <strong>{{ count }}</strong> game{% if count != 1 %}s{% endif %} during this session.</p>
+  <div class="stack" style="margin-top: 16px;">
+    <a href="/view/shelf/{{ shelf.shelf_id }}" class="btn btn-primary btn-block">View {{ shelf.name }}</a>
+    <a href="/" class="btn btn-secondary btn-block">Back to Home</a>
+  </div>
+</section>
+{% else %}
+<section class="card card-highlight-warning">
+  <div class="pill-row">
+    <span class="pill pill-warning">Shelf Mode Active</span>
+    {% if shelf_mode %}
+    <span class="pill" data-expires-at="{{ shelf_mode.expires_at }}">5:00 left</span>
+    {% endif %}
+  </div>
+  <h1>Ready for Games &rarr; {{ shelf.name }}</h1>
+  {% if switched_from %}
+  <p class="small muted">Switched from <strong>{{ switched_from }}</strong>.</p>
+  {% endif %}
+  <p>Tap any game tag to assign its location to <strong>{{ shelf.name }}</strong>. Tap this shelf tag again (or wait 5 minutes) to exit Shelf Mode.</p>
+
+  {% if shelf_mode and shelf_mode.assigned_game_names %}
+  <div class="card" style="margin-top: 14px; background: var(--surface-elevated);">
+    <h3>Shelved This Session ({{ shelf_mode.assigned_count }})</h3>
+    <ul style="margin: 6px 0 0; padding-left: 20px;">
+      {% for gname in shelf_mode.assigned_game_names %}
+      <li>{{ gname }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <div class="stack" style="margin-top: 16px;">
+    <form method="post" action="/shelf-mode/exit">
+      <input type="hidden" name="next" value="/view/shelf/{{ shelf.shelf_id }}">
+      <button type="submit" class="btn btn-secondary btn-block">Exit Shelf Mode</button>
+    </form>
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card card-highlight-success">
+  <div class="pill-row">
+    <span class="pill pill-success">Location Updated</span>
+    {% if shelf_mode %}
+    <span class="pill pill-warning" data-expires-at="{{ shelf_mode.expires_at }}">Active</span>
+    {% endif %}
+  </div>
+
+  <h1>{{ game.name }}</h1>
+  <p>
+    Assigned to <strong>{{ shelf.name if shelf else game.shelf_name }}</strong>
+    {% if game.room %}({{ game.room }}){% endif %}.
+  </p>
+  {% if prev_name %}
+  <p class="small muted">Previously on: {{ prev_name }}</p>
+  {% endif %}
+
+  <div class="stack" style="margin-top: 16px;">
+    <a href="/games/{{ game.game_id }}" class="btn btn-primary btn-block">Log a Play Instead</a>
+
+    <form method="post" action="/games/{{ game.game_id }}/shelf">
+      <input type="hidden" name="shelf_id" value="{{ prev_id }}">
+      <input type="hidden" name="next" value="/games/{{ game.game_id }}">
+      <button type="submit" class="btn btn-danger btn-block">
+        Undo Move{% if prev_name %} (Revert to {{ prev_name }}){% else %} (Unassign){% endif %}
+      </button>
+    </form>
+
+    {% if bgg_url %}
+    <a href="{{ bgg_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-block btn-sm">
+      Add / View on BGG (#{{ game.bgg_id }})
+    </a>
+    {% endif %}
+
+    {% if shelf_mode %}
+    <form method="post" action="/shelf-mode/exit">
+      <input type="hidden" name="next" value="/view/shelf/{{ shelf_mode.active_shelf_id }}">
+      <button type="submit" class="btn btn-secondary btn-block btn-sm">Exit Shelf Mode</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+
+{% endblock %}

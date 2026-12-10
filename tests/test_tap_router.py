@@ -1,0 +1,104 @@
+"""State-machine unit tests for TapRouter and RegistrationService."""
+
+from __future__ import annotations
+
+from bgstats_nfc.models import TagRecord
+from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.registration import RegistrationService
+from bgstats_nfc.services.tap_router import TapRouter
+
+
+class FakeClock:
+    def __init__(self, initial: int = 10_000) -> None:
+        self.now = initial
+
+    def __call__(self) -> int:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now += seconds
+
+
+def test_unregistered_preprovisioned_and_arbitrary_tags(repo: NfcRepository) -> None:
+    clock = FakeClock()
+    router = TapRouter(repo, shelf_timeout_seconds=300, clock=clock)
+
+    repo.upsert_tag(TagRecord(tag_id="prov0001", status="UNREGISTERED"))
+    res_prov = router.handle_tap("prov0001", "owner")
+    assert res_prov.kind == "REGISTER"
+    assert res_prov.redirect_url == "/register/prov0001"
+
+    res_manual = router.handle_tap("ManualTag", "owner")
+    assert res_manual.kind == "REGISTER"
+    assert res_manual.redirect_url == "/register/manualtag"
+
+
+def test_shelf_mode_lifecycle_sliding_timeout_switch_and_toggle(repo: NfcRepository) -> None:
+    clock = FakeClock(initial=1_000)
+    reg = RegistrationService(repo)
+    router = TapRouter(repo, shelf_timeout_seconds=300, clock=clock)
+
+    shelf_a = reg.register_shelf_tag("shelfa01", name="Kallax A1", room="Den")
+    shelf_b = reg.register_shelf_tag("shelfb02", name="Kallax B2", room="Den")
+    game_1 = reg.register_game_tag("game0001", name="Cascadia", bgg_id=295947)
+    game_2 = reg.register_game_tag("game0002", name="Wingspan", bgg_id=266192)
+
+    # 1. Game tap outside shelf mode -> OPEN_GAME
+    res = router.handle_tap("game0001", "owner")
+    assert res.kind == "OPEN_GAME"
+    assert res.redirect_url == f"/games/{game_1.game_id}"
+
+    # 2. Tap Shelf A -> enters shelf mode with 300s TTL (expires_at = 1300)
+    res = router.handle_tap("shelfa01", "owner")
+    assert res.kind == "SHELF_MODE_ACTIVE"
+    assert res.metadata["shelf_id"] == shelf_a.shelf_id
+    assert res.metadata["expires_at"] == 1300
+
+    # 3. Advance 200s, tap Game 1 -> assigns Shelf A and slides TTL to 1500
+    clock.advance(200)
+    res = router.handle_tap("game0001", "owner")
+    assert res.kind == "GAME_SHELVED"
+    assert res.metadata["expires_at"] == 1500
+    assert repo.get_game(game_1.game_id).shelf_id == shelf_a.shelf_id  # type: ignore[union-attr]
+
+    # 4. Immediate duplicate bounce tap within 5s does not double count
+    clock.advance(2)
+    res_bounce = router.handle_tap("game0001", "owner")
+    assert res_bounce.kind == "GAME_SHELVED"
+    assert res_bounce.metadata["debounced"] is True
+    assert repo.get_shelf_mode("owner", now_epoch=clock()).assigned_count == 1  # type: ignore[union-attr]
+
+    # 5. Advance 150s (total 352s from initial tap, still within slid 1500 TTL) and tap Game 2
+    clock.advance(150)
+    res_g2 = router.handle_tap("game0002", "owner")
+    assert res_g2.kind == "GAME_SHELVED"
+    assert repo.get_shelf_mode("owner", now_epoch=clock()).assigned_count == 2  # type: ignore[union-attr]
+    assert repo.get_game(game_2.game_id).shelf_id == shelf_a.shelf_id  # type: ignore[union-attr]
+
+    # 6. Tap Shelf B while Shelf A is active -> switches directly to Shelf B
+    res_switch = router.handle_tap("shelfb02", "owner")
+    assert res_switch.kind == "SHELF_MODE_ACTIVE"
+    assert res_switch.metadata["shelf_id"] == shelf_b.shelf_id
+    assert res_switch.metadata["switched_from"] == "Kallax A1"
+
+    # 7. Tap Shelf B again -> toggles Shelf Mode off
+    res_end = router.handle_tap("shelfb02", "owner")
+    assert res_end.kind == "SHELF_MODE_ENDED"
+    assert repo.get_shelf_mode("owner", now_epoch=clock()) is None
+
+    # 8. Enter Shelf A, then let 301s elapse -> Game tap opens Game Landing Page
+    router.handle_tap("shelfa01", "owner")
+    clock.advance(301)
+    res_expired = router.handle_tap("game0001", "owner")
+    assert res_expired.kind == "OPEN_GAME"
+    assert res_expired.redirect_url == f"/games/{game_1.game_id}"
+
+
+def test_action_tag_routing(repo: NfcRepository) -> None:
+    reg = RegistrationService(repo)
+    router = TapRouter(repo)
+    reg.register_action_tag("tblstart", action_type="START_TIMER")
+
+    res = router.handle_tap("tblstart", "owner")
+    assert res.kind == "ACTION"
+    assert res.redirect_url == "/view/action/START_TIMER"

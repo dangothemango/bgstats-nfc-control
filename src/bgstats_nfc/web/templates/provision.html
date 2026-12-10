@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if sync_status %}
+<section class="card card-highlight-success">
+  <strong>Google Sheets Sync:</strong> {{ sync_status }}
+</section>
+{% endif %}
+
+<section class="card">
+  <h1>Provision NFC Tag URLs</h1>
+  <p class="small muted">Generate collision-free 8-character tag URLs to batch-write onto NFC stickers.</p>
+  <form method="post" action="/admin/provision" class="stack">
+    <div class="row">
+      <div>
+        <label for="prov-count">Quantity (1–500)</label>
+        <input id="prov-count" name="count" type="number" min="1" max="500" value="10" required>
+      </div>
+      <div>
+        <label for="prov-batch">Batch Label (optional)</label>
+        <input id="prov-batch" name="batch_id" type="text" placeholder="e.g. pack-1">
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">Generate Tag Batch</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+    <h2 style="margin: 0;">Copy Next URL Stepper</h2>
+    <span id="stepper-counter" class="pill mono">0 / 0</span>
+  </div>
+  <div class="stepper-box stack">
+    <div id="stepper-current-url" class="url-preview mono">Loading...</div>
+    <div class="row">
+      <button id="stepper-copy-btn" type="button" class="btn btn-primary">Copy &amp; Next</button>
+      <button id="stepper-next-btn" type="button" class="btn btn-secondary">Skip</button>
+      <a id="stepper-test-link" href="#" class="btn btn-secondary">Open Tag</a>
+    </div>
+  </div>
+  <script id="unregistered-urls-json" type="application/json">{{ unregistered_urls | tojson }}</script>
+</section>
+
+<section class="card">
+  <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+    <h2 style="margin: 0;">Tools &amp; Export</h2>
+  </div>
+  <div class="row">
+    <a href="/admin/provision/export.csv{% if batch_id %}?batch_id={{ batch_id }}{% endif %}" class="btn btn-secondary">
+      Download CSV{% if batch_id %} ({{ batch_id }}){% endif %}
+    </a>
+    <form method="post" action="/admin/sync-sheets">
+      <button type="submit" class="btn btn-secondary btn-block">Sync Google Sheets Now</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Recent Tags{% if batch_id %} (Batch: {{ batch_id }}){% endif %}</h2>
+  {% if batch_id %}
+  <p class="small"><a href="/admin/provision">Show all batches</a></p>
+  {% endif %}
+  {% if tag_items %}
+    {% for item in tag_items %}
+    <div class="list-item">
+      <div>
+        <div class="list-title mono">{{ item.tag.tag_id }}</div>
+        <div class="small muted">
+          {{ item.tag.status }}{% if item.tag.tag_type %} ({{ item.tag.tag_type }}){% endif %}
+          {% if item.tag.batch_id %}&middot; {{ item.tag.batch_id }}{% endif %}
+        </div>
+      </div>
+      <a href="/t/{{ item.tag.tag_id }}" class="btn btn-secondary btn-sm">Tap</a>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">No tags provisioned yet.</p>
+  {% endif %}
+</section>
+
+{% endblock %}

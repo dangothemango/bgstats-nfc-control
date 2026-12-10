@@ -1,0 +1,247 @@
+"""NFC tap state machine routing."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlencode
+
+from bgstats_nfc.models import ShelfModeState, normalize_tag_id, utc_now_iso
+from bgstats_nfc.repo import NfcRepository
+
+TapActionKind = Literal[
+    "REGISTER",
+    "SHELF_MODE_ACTIVE",
+    "SHELF_MODE_ENDED",
+    "GAME_SHELVED",
+    "OPEN_GAME",
+    "ACTION",
+]
+
+
+@dataclass
+class TapResult:
+    """Result of handling an NFC tag tap."""
+
+    kind: TapActionKind
+    tag_id: str
+    redirect_url: str
+    message: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class TapRouter:
+    """Stateful NFC tap router backed by DynamoDB single-table repository."""
+
+    DUPLICATE_TAP_DEBOUNCE_SECONDS = 5
+
+    def __init__(
+        self,
+        repo: NfcRepository,
+        shelf_timeout_seconds: int = 300,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        self.repo = repo
+        self.shelf_timeout_seconds = shelf_timeout_seconds
+        self.clock = clock or (lambda: int(time.time()))
+
+    def handle_tap(self, raw_tag_id: str, user_id: str) -> TapResult:
+        """Process an NFC tag tap and return a PRG redirect result."""
+        tag_id = normalize_tag_id(raw_tag_id)
+        now = self.clock()
+        tag = self.repo.get_tag(tag_id)
+
+        if tag is None or tag.status == "UNREGISTERED" or tag.tag_type is None:
+            return TapResult(
+                kind="REGISTER",
+                tag_id=tag_id,
+                redirect_url=f"/register/{tag_id}",
+                message="Unregistered tag — ready to bind to a game, shelf, or action.",
+            )
+
+        if tag.tag_type == "SHELF":
+            return self._handle_shelf_tap(tag_id, tag.entity_id, user_id, now)
+
+        if tag.tag_type == "GAME":
+            return self._handle_game_tap(tag_id, tag.entity_id, user_id, now)
+
+        if tag.tag_type == "ACTION":
+            action_type = tag.action_type or "UNKNOWN"
+            return TapResult(
+                kind="ACTION",
+                tag_id=tag_id,
+                redirect_url=f"/view/action/{action_type}",
+                message=f"Action tag triggered: {action_type}.",
+                metadata={"action_type": action_type},
+            )
+
+        return TapResult(
+            kind="REGISTER",
+            tag_id=tag_id,
+            redirect_url=f"/register/{tag_id}",
+            message="Tag needs registration.",
+        )
+
+    def _handle_shelf_tap(
+        self,
+        tag_id: str,
+        shelf_id: str | None,
+        user_id: str,
+        now: int,
+    ) -> TapResult:
+        shelf = self.repo.get_shelf(shelf_id) if shelf_id else None
+        if shelf is None:
+            return TapResult(
+                kind="REGISTER",
+                tag_id=tag_id,
+                redirect_url=f"/register/{tag_id}",
+                message="Linked shelf record was not found — please re-register this tag.",
+            )
+
+        active = self.repo.get_shelf_mode(user_id, now_epoch=now)
+        if active and active.active_shelf_id == shelf.shelf_id:
+            self.repo.clear_shelf_mode(user_id)
+            query = urlencode({"status": "ended", "count": active.assigned_count})
+            return TapResult(
+                kind="SHELF_MODE_ENDED",
+                tag_id=tag_id,
+                redirect_url=f"/view/shelf-mode/{shelf.shelf_id}?{query}",
+                message=f"Exited shelf mode for {shelf.name}.",
+                metadata={
+                    "shelf_id": shelf.shelf_id,
+                    "shelf_name": shelf.name,
+                    "assigned_count": active.assigned_count,
+                },
+            )
+
+        switched_from = active.active_shelf_name if active else None
+        now_iso = utc_now_iso()
+        new_state = ShelfModeState(
+            user_id=user_id,
+            active_shelf_id=shelf.shelf_id,
+            active_shelf_name=shelf.name,
+            assigned_count=0,
+            assigned_game_ids=[],
+            assigned_game_names=[],
+            last_assigned_game_id=None,
+            last_assigned_at=0,
+            started_at=now_iso,
+            updated_at=now_iso,
+            expires_at=now + self.shelf_timeout_seconds,
+        )
+        self.repo.set_shelf_mode(new_state)
+
+        params: dict[str, str] = {"status": "active"}
+        if switched_from:
+            params["switched_from"] = switched_from
+        query = urlencode(params)
+        return TapResult(
+            kind="SHELF_MODE_ACTIVE",
+            tag_id=tag_id,
+            redirect_url=f"/view/shelf-mode/{shelf.shelf_id}?{query}",
+            message=f"Shelf mode active for {shelf.name}.",
+            metadata={
+                "shelf_id": shelf.shelf_id,
+                "shelf_name": shelf.name,
+                "switched_from": switched_from,
+                "expires_at": new_state.expires_at,
+            },
+        )
+
+    def _handle_game_tap(
+        self,
+        tag_id: str,
+        game_id: str | None,
+        user_id: str,
+        now: int,
+    ) -> TapResult:
+        game = self.repo.get_game(game_id) if game_id else None
+        if game is None:
+            return TapResult(
+                kind="REGISTER",
+                tag_id=tag_id,
+                redirect_url=f"/register/{tag_id}",
+                message="Linked game record was not found — please re-register this tag.",
+            )
+
+        active = self.repo.get_shelf_mode(user_id, now_epoch=now)
+        if active is None:
+            return TapResult(
+                kind="OPEN_GAME",
+                tag_id=tag_id,
+                redirect_url=f"/games/{game.game_id}",
+                message=f"Opening {game.name}.",
+                metadata={"game_id": game.game_id, "game_name": game.name},
+            )
+
+        shelf = self.repo.get_shelf(active.active_shelf_id)
+        if shelf is None:
+            self.repo.clear_shelf_mode(user_id)
+            return TapResult(
+                kind="OPEN_GAME",
+                tag_id=tag_id,
+                redirect_url=f"/games/{game.game_id}",
+                message=f"Opening {game.name}.",
+                metadata={"game_id": game.game_id, "game_name": game.name},
+            )
+
+        prev_shelf_id = game.shelf_id or ""
+        prev_shelf_name = game.shelf_name or ""
+
+        is_duplicate_bounce = (
+            active.last_assigned_game_id == game.game_id
+            and (now - active.last_assigned_at) <= self.DUPLICATE_TAP_DEBOUNCE_SECONDS
+        )
+
+        self.repo.update_game_shelf(
+            game_id=game.game_id,
+            shelf_id=shelf.shelf_id,
+            shelf_name=shelf.name,
+            room=shelf.room,
+        )
+
+        updated_ids = list(active.assigned_game_ids)
+        updated_names = list(active.assigned_game_names)
+        updated_count = active.assigned_count
+        if not is_duplicate_bounce:
+            updated_count += 1
+            updated_ids.append(game.game_id)
+            updated_names.append(game.name)
+
+        refreshed = active.model_copy(
+            update={
+                "assigned_count": updated_count,
+                "assigned_game_ids": updated_ids,
+                "assigned_game_names": updated_names,
+                "last_assigned_game_id": game.game_id,
+                "last_assigned_at": now,
+                "updated_at": utc_now_iso(),
+                "expires_at": now + self.shelf_timeout_seconds,
+            }
+        )
+        self.repo.set_shelf_mode(refreshed)
+
+        params: dict[str, str] = {"shelf": shelf.shelf_id}
+        if prev_shelf_id:
+            params["prev_id"] = prev_shelf_id
+        if prev_shelf_name:
+            params["prev_name"] = prev_shelf_name
+        query = urlencode(params)
+        return TapResult(
+            kind="GAME_SHELVED",
+            tag_id=tag_id,
+            redirect_url=f"/view/shelved/{game.game_id}?{query}",
+            message=f"Assigned {game.name} to {shelf.name}.",
+            metadata={
+                "game_id": game.game_id,
+                "game_name": game.name,
+                "shelf_id": shelf.shelf_id,
+                "shelf_name": shelf.name,
+                "prev_shelf_id": prev_shelf_id or None,
+                "prev_shelf_name": prev_shelf_name or None,
+                "expires_at": refreshed.expires_at,
+                "debounced": is_duplicate_bounce,
+            },
+        )

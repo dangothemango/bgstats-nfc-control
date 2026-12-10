@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{{ title | default("BG Stats NFC Control") }}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-nav">
+      <a href="/" class="brand">BG Stats NFC</a>
+      <nav class="nav-links">
+        <a href="/" class="nav-link">Home</a>
+        <a href="/admin/provision" class="nav-link">Tags</a>
+      </nav>
+    </header>
+
+    {% if shelf_mode %}
+    <div class="shelf-banner">
+      <div class="shelf-banner-info">
+        <span class="shelf-banner-title">Shelf Mode Active: {{ shelf_mode.active_shelf_name }}</span>
+        <span class="shelf-banner-sub">
+          Tap game tags to shelve &middot; {{ shelf_mode.assigned_count }} assigned &middot;
+          <strong data-expires-at="{{ shelf_mode.expires_at }}">Active</strong>
+        </span>
+      </div>
+      <form method="post" action="/shelf-mode/exit">
+        <input type="hidden" name="next" value="/">
+        <button type="submit" class="btn btn-secondary btn-sm">Done</button>
+      </form>
+    </div>
+    {% endif %}
+
+    <main>
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <h2>Test a Tag URL</h2>
+  <p class="small muted">Enter an 8-char tag ID (or paste a full <span class="mono">/t/...</span> URL) to simulate an iPhone NFC tap.</p>
+  <form id="manual-tap-form" class="row">
+    <input id="manual-tag-input" type="text" placeholder="e.g. demo0001 or k7m2x9p4" autocomplete="off" autocapitalize="none">
+    <button type="submit" class="btn btn-primary">Simulate Tap</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+    <h2 style="margin: 0;">Shelves ({{ shelves | length }})</h2>
+    <a href="/admin/provision" class="btn btn-secondary btn-sm">+ Provision Tags</a>
+  </div>
+  {% if shelves %}
+    {% for s in shelves %}
+    <div class="list-item">
+      <div>
+        <a href="/view/shelf/{{ s.shelf_id }}" class="list-title">{{ s.name }}</a>
+        <div class="small muted">
+          {% if s.room %}{{ s.room }}{% else %}No room{% endif %}
+          {% if s.tag_id %}&middot; Tag <span class="mono">{{ s.tag_id }}</span>{% endif %}
+        </div>
+      </div>
+      {% if s.tag_id %}
+      <a href="/t/{{ s.tag_id }}" class="btn btn-secondary btn-sm">Tap Shelf</a>
+      {% endif %}
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted small">No shelves registered yet. Tap an unregistered tag or simulate one above.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Games ({{ games | length }}{% if selected_shelf %} / {{ all_games_count }}{% endif %})</h2>
+  <div class="filter-pills">
+    <a href="/" class="filter-pill {% if not selected_shelf %}active{% endif %}">All</a>
+    {% for s in shelves %}
+    <a href="/?shelf={{ s.shelf_id }}" class="filter-pill {% if selected_shelf == s.shelf_id %}active{% endif %}">{{ s.name }}</a>
+    {% endfor %}
+    <a href="/?shelf=__unassigned__" class="filter-pill {% if selected_shelf == '__unassigned__' %}active{% endif %}">Unassigned</a>
+  </div>
+
+  {% if games %}
+    {% for g in games %}
+    <div class="list-item">
+      <div>
+        <a href="/games/{{ g.game_id }}" class="list-title">{{ g.name }}</a>
+        <div class="small muted">
+          {% if g.shelf_name %}Shelf: <strong>{{ g.shelf_name }}</strong>{% else %}No shelf set{% endif %}
+          {% if g.bgg_id %}&middot; BGG #{{ g.bgg_id }}{% endif %}
+        </div>
+      </div>
+      {% if g.tag_id %}
+      <a href="/t/{{ g.tag_id }}" class="btn btn-secondary btn-sm">Tap Tag</a>
+      {% else %}
+      <a href="/games/{{ g.game_id }}" class="btn btn-secondary btn-sm">Open</a>
+      {% endif %}
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="muted small">No games match this filter yet.</p>
+  {% endif %}
+</section>
+
+{% endblock %}

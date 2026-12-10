@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Shelf</span>
+    {% if shelf.room %}
+    <span class="pill">{{ shelf.room }}</span>
+    {% endif %}
+    {% if shelf.tag_id %}
+    <span class="pill mono">Tag {{ shelf.tag_id }}</span>
+    {% endif %}
+  </div>
+  <h1>{{ shelf.name }}</h1>
+  {% if shelf.notes %}
+  <p class="small muted">{{ shelf.notes }}</p>
+  {% endif %}
+
+  {% if shelf.tag_id %}
+  <div style="margin-top: 14px;">
+    <a href="/t/{{ shelf.tag_id }}" class="btn btn-primary btn-block">Enter Shelf Mode</a>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Games on This Shelf ({{ games | length }})</h2>
+  {% if games %}
+    {% for g in games %}
+    <div class="list-item">
+      <div>
+        <a href="/games/{{ g.game_id }}" class="list-title">{{ g.name }}</a>
+        <div class="small muted">
+          {% if g.bgg_id %}BGG #{{ g.bgg_id }}{% else %}No BGG ID{% endif %}
+          {% if g.tag_id %}&middot; Tag <span class="mono">{{ g.tag_id }}</span>{% endif %}
+        </div>
+      </div>
+      <a href="/games/{{ g.game_id }}" class="btn btn-secondary btn-sm">Open</a>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">No games assigned to this shelf yet. Enter Shelf Mode and tap game tags to assign them here.</p>
+  {% endif %}
+</section>
+
+{% endblock %}

@@ -1,0 +1,93 @@
+"""Domain models and validation helpers for bgstats-nfc-control."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+TagStatus = Literal["UNREGISTERED", "REGISTERED"]
+TagType = Literal["GAME", "SHELF", "ACTION"]
+ActionType = Literal["START_TIMER", "END_TIMER"]
+
+_TAG_ID_PATTERN = re.compile(r"^[a-z0-9_-]{3,32}$")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat()
+
+
+def normalize_tag_id(raw: str) -> str:
+    """Normalize and validate an NFC tag identifier."""
+    normalized = raw.strip().lower()
+    if not _TAG_ID_PATTERN.match(normalized):
+        raise ValueError(
+            "Invalid tag ID: must be 3-32 characters using lowercase letters, digits, '-' or '_'."
+        )
+    return normalized
+
+
+class TagRecord(BaseModel):
+    """Represents a physical NFC sticker provisioned or tapped in the system."""
+
+    tag_id: str
+    status: TagStatus = "UNREGISTERED"
+    tag_type: TagType | None = None
+    entity_id: str | None = None
+    action_type: ActionType | None = None
+    batch_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class GameRecord(BaseModel):
+    """Represents a board game tracked in the collection."""
+
+    game_id: str
+    name: str
+    tag_id: str | None = None
+    bgg_id: int | None = None
+    shelf_id: str | None = None
+    shelf_name: str | None = None
+    room: str | None = None
+    thumbnail_url: str | None = None
+    highest_wins: bool = True
+    no_points: bool = False
+    in_bgg_collection: bool | None = None
+    bgg_checked_at: str | None = None
+    source_game_id: str
+    play_count: int = 0
+    last_played_at: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ShelfRecord(BaseModel):
+    """Represents a physical shelf/storage location."""
+
+    shelf_id: str
+    name: str
+    tag_id: str | None = None
+    room: str = ""
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ShelfModeState(BaseModel):
+    """Ephemeral per-user state for active multi-game shelf assignment."""
+
+    user_id: str
+    active_shelf_id: str
+    active_shelf_name: str
+    assigned_count: int = 0
+    assigned_game_ids: list[str] = Field(default_factory=list)
+    assigned_game_names: list[str] = Field(default_factory=list)
+    last_assigned_game_id: str | None = None
+    last_assigned_at: int = 0
+    started_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    expires_at: int

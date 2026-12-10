@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Table Action</span>
+    <span class="pill mono">{{ action_type }}</span>
+  </div>
+  <h1>Table Action Tag Registered</h1>
+  <p class="muted">
+    This sticker is bound to <strong>{{ action_type }}</strong>. Live table start/end play timers and the mobile scorecard arrive in Phase 2.
+  </p>
+  <a href="/" class="btn btn-primary btn-block" style="margin-top: 14px;">Back to Home</a>
+</section>
+
+{% endblock %}

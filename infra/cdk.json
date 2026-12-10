@@ -1,0 +1,10 @@
+{
+  "app": "python3 app.py",
+  "context": {
+    "region": "us-east-1",
+    "domain_name": "nfc.dangorman.io",
+    "hosted_zone_name": "dangorman.io",
+    "ssm_prefix": "/bgstats-nfc",
+    "shelf_mode_timeout_seconds": 300
+  }
+}

@@ -1,0 +1,107 @@
+"""AWS CDK infrastructure assertion tests."""
+
+from __future__ import annotations
+
+import aws_cdk as cdk
+from aws_cdk.assertions import Match, Template
+from stacks.nfc_control_stack import NfcControlStack
+
+
+def test_cdk_stack_synthesizes_expected_resources() -> None:
+    app = cdk.App()
+    stack = NfcControlStack(
+        app,
+        "TestNfcControlStack",
+        domain_name="nfc.dangorman.io",
+        hosted_zone_name="dangorman.io",
+        hosted_zone_id="Z1234567890ABC",
+        enable_custom_domain=True,
+        ssm_prefix="/bgstats-nfc",
+        allow_source_fallback=True,
+        env=cdk.Environment(account="123456789012", region="us-east-1"),
+    )
+    template = Template.from_stack(stack)
+
+    # DynamoDB table with GSI1, TTL, Stream, and PITR
+    template.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "BillingMode": "PAY_PER_REQUEST",
+            "TimeToLiveSpecification": {"AttributeName": "expires_at", "Enabled": True},
+            "StreamSpecification": {"StreamViewType": "NEW_AND_OLD_IMAGES"},
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
+            "GlobalSecondaryIndexes": Match.array_with([Match.object_like({"IndexName": "GSI1"})]),
+        },
+    )
+
+    # Web + Sheets Lambdas running Python 3.12
+    template.resource_count_is("AWS::Lambda::Function", 2)
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Runtime": "python3.12",
+            "Handler": "bgstats_nfc.handlers.web_handler.handler",
+            "Environment": {
+                "Variables": Match.object_like(
+                    {
+                        "BASE_URL": "https://nfc.dangorman.io",
+                        "SSM_PREFIX": "/bgstats-nfc",
+                        "SHELF_MODE_TIMEOUT_SECONDS": "300",
+                    }
+                )
+            },
+        },
+    )
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Runtime": "python3.12",
+            "Handler": "bgstats_nfc.handlers.stream_handler.handler",
+        },
+    )
+
+    # Stream EventSourceMapping + SQS DLQ
+    template.resource_count_is("AWS::SQS::Queue", 1)
+    template.has_resource_properties(
+        "AWS::Lambda::EventSourceMapping",
+        {
+            "BatchSize": 25,
+            "BisectBatchOnFunctionError": True,
+            "MaximumRetryAttempts": 3,
+            "StartingPosition": "LATEST",
+        },
+    )
+
+    # SSM least-privilege policy
+    template.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+                                "Effect": "Allow",
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
+
+    # HTTP API + ACM Certificate + API Gateway Custom Domain + Route53 A Record
+    template.resource_count_is("AWS::ApiGatewayV2::Api", 1)
+    template.has_resource_properties(
+        "AWS::CertificateManager::Certificate",
+        {"DomainName": "nfc.dangorman.io"},
+    )
+    template.has_resource_properties(
+        "AWS::ApiGatewayV2::DomainName",
+        {"DomainName": "nfc.dangorman.io"},
+    )
+    template.has_resource_properties(
+        "AWS::Route53::RecordSet",
+        {"Name": "nfc.dangorman.io.", "Type": "A"},
+    )

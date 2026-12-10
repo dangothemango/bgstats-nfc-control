@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="pill-row">
+    {% if game.shelf_name %}
+    <a href="/view/shelf/{{ game.shelf_id }}" class="pill pill-success">
+      Shelf: {{ game.shelf_name }}{% if game.room %} ({{ game.room }}){% endif %}
+    </a>
+    {% else %}
+    <span class="pill pill-warning">No Shelf Assigned</span>
+    {% endif %}
+    {% if game.tag_id %}
+    <span class="pill mono">Tag {{ game.tag_id }}</span>
+    {% endif %}
+    <span class="pill">Plays: {{ game.play_count }}</span>
+  </div>
+
+  <h1>{{ game.name }}</h1>
+
+  {% if bgg_url %}
+  <p class="small muted">
+    BoardGameGeek ID: <a href="{{ bgg_url }}" target="_blank" rel="noopener">#{{ game.bgg_id }}</a>
+  </p>
+  {% else %}
+  <p class="small muted">
+    No BGG ID linked yet. Add one below so BG Stats pre-selects this game automatically.
+  </p>
+  {% endif %}
+
+  <div class="stack" style="margin-top: 16px;">
+    <a href="{{ bgstats_universal_url }}" class="btn btn-success btn-block">
+      Start New Play in BG Stats
+    </a>
+    <a href="{{ bgstats_scheme_url }}" class="btn btn-secondary btn-block btn-sm">
+      Direct App Link (bgstats://)
+    </a>
+    {% if bgg_url %}
+    <a href="{{ bgg_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-block btn-sm">
+      Open on BoardGameGeek
+    </a>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <h2>Move to Shelf</h2>
+  <form method="post" action="/games/{{ game.game_id }}/shelf" class="stack">
+    <div>
+      <label for="move-shelf-id">Location</label>
+      <select id="move-shelf-id" name="shelf_id">
+        <option value="">-- Unassigned --</option>
+        {% for s in shelves %}
+        <option value="{{ s.shelf_id }}" {% if game.shelf_id == s.shelf_id %}selected{% endif %}>
+          {{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}
+        </option>
+        {% endfor %}
+      </select>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">Update Shelf</button>
+  </form>
+</section>
+
+<section class="card">
+  <details>
+    <summary>Edit Game Details</summary>
+    <form method="post" action="/games/{{ game.game_id }}/edit" class="stack" style="margin-top: 12px;">
+      <div>
+        <label for="edit-name">Game Name</label>
+        <input id="edit-name" name="name" type="text" value="{{ game.name }}" required>
+      </div>
+      <div>
+        <label for="edit-bgg-id">BGG Game ID</label>
+        <input id="edit-bgg-id" name="bgg_id" type="number" inputmode="numeric" value="{{ game.bgg_id if game.bgg_id else '' }}" placeholder="e.g. 295947">
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" name="highest_wins" value="true" {% if game.highest_wins %}checked{% endif %}>
+        <span>Highest score wins</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" name="no_points" value="true" {% if game.no_points %}checked{% endif %}>
+        <span>Win/loss only (no numeric points)</span>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Save Changes</button>
+    </form>
+  </details>
+</section>
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill">Coming in Phase 2</span>
+  </div>
+  <h2>Session Controls</h2>
+  <p class="small muted">
+    Player selection chips, Table Start/End NFC timers, and a mobile Scorecard feeding directly into BG Stats will live right here.
+  </p>
+</section>
+
+{% endblock %}

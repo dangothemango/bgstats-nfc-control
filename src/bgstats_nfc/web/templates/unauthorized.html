@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{{ title | default("Device Not Paired") }}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <section class="card">
+      <div class="pill-row">
+        <span class="pill pill-warning">401 Unauthorized</span>
+      </div>
+      <h1>Device Not Paired</h1>
+      <p class="muted">
+        {{ error | default("Open your one-time setup URL (/auth/setup?token=...) on this device to pair Safari with your collection.") }}
+      </p>
+    </section>
+  </div>
+</body>
+</html>

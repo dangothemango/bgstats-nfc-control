@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Unregistered Tag</span>
+    <span class="pill mono">{{ tag_id }}</span>
+  </div>
+  <h1>Register NFC Tag</h1>
+  <p class="small muted url-preview mono">{{ tag_url }}</p>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn {% if active_tab == 'game' %}active{% endif %}" data-tab-target="game">Board Game</button>
+    <button type="button" class="tab-btn {% if active_tab == 'shelf' %}active{% endif %}" data-tab-target="shelf">Shelf</button>
+    <button type="button" class="tab-btn {% if active_tab == 'action' %}active{% endif %}" data-tab-target="action">Table Action</button>
+  </div>
+
+  <div class="tab-panel {% if active_tab == 'game' %}active{% endif %}" data-tab-panel="game">
+    <form method="post" action="/register/{{ tag_id }}/game" class="stack">
+      <div>
+        <label for="game-name">Game Name</label>
+        <input id="game-name" name="name" type="text" placeholder="e.g. Cascadia" autocomplete="off">
+      </div>
+      <div>
+        <label for="game-bgg-id">BGG Game ID (optional, enables BG Stats auto-select)</label>
+        <input id="game-bgg-id" name="bgg_id" type="number" inputmode="numeric" placeholder="e.g. 295947">
+      </div>
+      <div>
+        <label for="game-shelf-id">Initial Shelf (optional)</label>
+        <select id="game-shelf-id" name="shelf_id">
+          <option value="">-- Unassigned --</option>
+          {% for s in shelves %}
+          <option value="{{ s.shelf_id }}">{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% if games %}
+      <div>
+        <label for="existing-game-id">Or Attach to Existing Game (overrides fields above)</label>
+        <select id="existing-game-id" name="existing_game_id">
+          <option value="">-- Create New Game --</option>
+          {% for g in games %}
+          <option value="{{ g.game_id }}">{{ g.name }}{% if g.tag_id %} (currently {{ g.tag_id }}){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% endif %}
+      <label class="checkbox-row">
+        <input type="checkbox" name="highest_wins" value="true" checked>
+        <span>Highest score wins</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" name="no_points" value="true">
+        <span>Win/loss only (no numeric points)</span>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Save Game Tag</button>
+    </form>
+  </div>
+
+  <div class="tab-panel {% if active_tab == 'shelf' %}active{% endif %}" data-tab-panel="shelf">
+    <form method="post" action="/register/{{ tag_id }}/shelf" class="stack">
+      <div>
+        <label for="shelf-name">Shelf Name</label>
+        <input id="shelf-name" name="name" type="text" placeholder="e.g. Kallax A2" autocomplete="off">
+      </div>
+      <div>
+        <label for="shelf-room">Room / Area (optional)</label>
+        <input id="shelf-room" name="room" type="text" placeholder="e.g. Game Room">
+      </div>
+      <div>
+        <label for="shelf-notes">Notes (optional)</label>
+        <input id="shelf-notes" name="notes" type="text" placeholder="e.g. Top row, heavy euros">
+      </div>
+      {% if shelves %}
+      <div>
+        <label for="existing-shelf-id">Or Attach to Existing Shelf</label>
+        <select id="existing-shelf-id" name="existing_shelf_id">
+          <option value="">-- Create New Shelf --</option>
+          {% for s in shelves %}
+          <option value="{{ s.shelf_id }}">{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% endif %}
+      <button type="submit" class="btn btn-primary btn-block">Save Shelf Tag</button>
+    </form>
+  </div>
+
+  <div class="tab-panel {% if active_tab == 'action' %}active{% endif %}" data-tab-panel="action">
+    <form method="post" action="/register/{{ tag_id }}/action" class="stack">
+      <div>
+        <label for="action-type">Table Action Trigger</label>
+        <select id="action-type" name="action_type">
+          <option value="START_TIMER">Table Start Timer (Phase 2)</option>
+          <option value="END_TIMER">Table End Timer &amp; Scorecard (Phase 2)</option>
+        </select>
+      </div>
+      <p class="small muted">Table timer tags become interactive once Phase 2 session tracking is added.</p>
+      <button type="submit" class="btn btn-primary btn-block">Save Action Tag</button>
+    </form>
+  </div>
+</section>
+
+{% endblock %}
