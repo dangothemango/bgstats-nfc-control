@@ -523,4 +523,312 @@
       });
     });
   }
+
+  // 11. New Play form source mode tabs & Add-to-Library shelf toggle (/plays/new)
+  var newPlayForm = document.getElementById("new-play-form");
+  if (newPlayForm) {
+    var sourceModeInput = document.getElementById("new-play-source-mode");
+    document.querySelectorAll("[data-play-source-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var mode = btn.getAttribute("data-play-source-tab");
+        if (sourceModeInput && mode) {
+          sourceModeInput.value = mode;
+        }
+      });
+    });
+
+    var addToLibCheckbox = document.getElementById("adhoc-add-to-library");
+    var adhocShelfWrap = document.getElementById("adhoc-shelf-wrap");
+    if (addToLibCheckbox && adhocShelfWrap) {
+      var syncShelfVis = function () {
+        adhocShelfWrap.style.display = addToLibCheckbox.checked ? "" : "none";
+      };
+      addToLibCheckbox.addEventListener("change", syncShelfVis);
+      syncShelfVis();
+    }
+  }
+
+  // 12. Live Play Session Timer ([data-session-timer])
+  function formatHMS(totalSeconds) {
+    var s = Math.max(0, Math.floor(totalSeconds));
+    var hrs = Math.floor(s / 3600);
+    var mins = Math.floor((s % 3600) / 60);
+    var secs = s % 60;
+    return (
+      (hrs < 10 ? "0" : "") +
+      hrs +
+      ":" +
+      (mins < 10 ? "0" : "") +
+      mins +
+      ":" +
+      (secs < 10 ? "0" : "") +
+      secs
+    );
+  }
+
+  function updateSessionTimers() {
+    var nowSec = Math.floor(Date.now() / 1000);
+    document.querySelectorAll("[data-session-timer]").forEach(function (el) {
+      var status = el.getAttribute("data-status") || "";
+      var startedAt = parseInt(el.getAttribute("data-started-at") || "0", 10);
+      var pausedSeconds = parseInt(el.getAttribute("data-paused-seconds") || "0", 10);
+      var pausedAt = parseInt(el.getAttribute("data-paused-at") || "0", 10);
+      var endedAt = parseInt(el.getAttribute("data-ended-at") || "0", 10);
+
+      if (!startedAt) {
+        el.textContent = "00:00:00";
+        return;
+      }
+      var ref = nowSec;
+      if (endedAt) {
+        ref = endedAt;
+      } else if (status === "PAUSED" && pausedAt) {
+        ref = pausedAt;
+      }
+      el.textContent = formatHMS(ref - startedAt - pausedSeconds);
+    });
+  }
+
+  if (document.querySelector("[data-session-timer]")) {
+    updateSessionTimers();
+    setInterval(updateSessionTimers, 1000);
+  }
+
+  // 13. Inline + Add Player chip widget ([data-inline-add-player])
+  document.querySelectorAll("[data-inline-add-player]").forEach(function (widget) {
+    var input = widget.querySelector("[data-inline-player-input]");
+    var btn = widget.querySelector("[data-inline-player-btn]");
+    var container = document.querySelector("[data-player-chip-container]");
+    if (!input || !btn || !container) return;
+
+    var submitInlinePlayer = function () {
+      var rawName = (input.value || "").trim();
+      if (!rawName) return;
+      btn.disabled = true;
+      fetch("/api/players", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: rawName, is_default: false }),
+      })
+        .then(function (resp) {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          return resp.json();
+        })
+        .then(function (data) {
+          var player = data && data.player;
+          if (!player || !player.player_id) return;
+
+          var existingInput = null;
+          container.querySelectorAll('input[name="player_ids"]').forEach(function (cb) {
+            if (cb.value === player.player_id) existingInput = cb;
+          });
+          if (existingInput) {
+            existingInput.checked = true;
+          } else {
+            var label = document.createElement("label");
+            label.className = "player-chip";
+            var cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.name = "player_ids";
+            cb.value = player.player_id;
+            cb.checked = true;
+            var span = document.createElement("span");
+            span.textContent = player.name;
+            label.appendChild(cb);
+            label.appendChild(span);
+            container.appendChild(label);
+          }
+          var hint = document.querySelector("[data-no-players-hint]");
+          if (hint) hint.style.display = "none";
+          input.value = "";
+        })
+        .finally(function () {
+          btn.disabled = false;
+        });
+    };
+
+    btn.addEventListener("click", submitInlinePlayer);
+    input.addEventListener("keydown", function (evt) {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        submitInlinePlayer();
+      }
+    });
+  });
+
+  // 14. Scorecard auto-winner highlight + Add Row ([data-scorecard-form])
+  var scorecardForm = document.querySelector("[data-scorecard-form]");
+  if (scorecardForm) {
+    var highestWins = scorecardForm.getAttribute("data-highest-wins") !== "false";
+    var noPoints = scorecardForm.getAttribute("data-no-points") === "true";
+    var manualWinnerOverride = false;
+
+    var refreshLeaders = function () {
+      var rows = Array.prototype.slice.call(
+        scorecardForm.querySelectorAll("[data-scorecard-row]")
+      );
+      if (noPoints || manualWinnerOverride) return;
+
+      var parsed = [];
+      rows.forEach(function (row, idx) {
+        var scoreEl = row.querySelector("[data-score-input]");
+        var raw = scoreEl ? (scoreEl.value || "").trim() : "";
+        if (raw !== "" && !isNaN(Number(raw))) {
+          parsed.push({ idx: idx, score: Number(raw) });
+        }
+      });
+
+      if (parsed.length === 0) {
+        rows.forEach(function (row) {
+          row.classList.remove("is-leader");
+        });
+        return;
+      }
+
+      var bestScore = parsed[0].score;
+      parsed.forEach(function (entry) {
+        if (highestWins ? entry.score > bestScore : entry.score < bestScore) {
+          bestScore = entry.score;
+        }
+      });
+
+      rows.forEach(function (row) {
+        var scoreEl = row.querySelector("[data-score-input]");
+        var cb = row.querySelector("[data-winner-checkbox]");
+        var raw = scoreEl ? (scoreEl.value || "").trim() : "";
+        var isLeader = raw !== "" && !isNaN(Number(raw)) && Number(raw) === bestScore;
+        row.classList.toggle("is-leader", isLeader);
+        if (cb) cb.checked = isLeader;
+      });
+    };
+
+    scorecardForm.addEventListener("change", function (evt) {
+      if (evt.target && evt.target.matches("[data-winner-checkbox]")) {
+        manualWinnerOverride = true;
+      }
+    });
+    scorecardForm.addEventListener("input", function (evt) {
+      if (evt.target && evt.target.matches("[data-score-input]")) {
+        refreshLeaders();
+      }
+    });
+
+    var addRowBtn = scorecardForm.querySelector("[data-add-scorecard-row]");
+    var rowsContainer = scorecardForm.querySelector("[data-scorecard-rows]");
+    if (addRowBtn && rowsContainer) {
+      addRowBtn.addEventListener("click", function () {
+        var currentRows = rowsContainer.querySelectorAll("[data-scorecard-row]");
+        var nextIdx = currentRows.length;
+        var row = document.createElement("div");
+        row.className = "scorecard-row";
+        row.setAttribute("data-scorecard-row", "");
+
+        var pid = document.createElement("input");
+        pid.type = "hidden";
+        pid.name = "player_id";
+        pid.value = "";
+        var spid = document.createElement("input");
+        spid.type = "hidden";
+        spid.name = "source_player_id";
+        spid.value = "";
+        row.appendChild(pid);
+        row.appendChild(spid);
+
+        var topRow = document.createElement("div");
+        topRow.className = "row";
+        topRow.style.justifyContent = "space-between";
+
+        var nameInput = document.createElement("input");
+        nameInput.type = "text";
+        nameInput.name = "player_name";
+        nameInput.placeholder = "Player name";
+        nameInput.style.fontWeight = "600";
+        topRow.appendChild(nameInput);
+
+        var winLabel = document.createElement("label");
+        winLabel.className = "winner-toggle";
+        var winCb = document.createElement("input");
+        winCb.type = "checkbox";
+        winCb.name = "winner_idx";
+        winCb.value = String(nextIdx);
+        winCb.setAttribute("data-winner-checkbox", "");
+        var winSpan = document.createElement("span");
+        winSpan.textContent = "Winner";
+        winLabel.appendChild(winCb);
+        winLabel.appendChild(winSpan);
+        topRow.appendChild(winLabel);
+
+        var startLabel = document.createElement("label");
+        startLabel.className = "winner-toggle";
+        var startRadio = document.createElement("input");
+        startRadio.type = "radio";
+        startRadio.name = "start_player_idx";
+        startRadio.value = String(nextIdx);
+        var startSpan = document.createElement("span");
+        startSpan.textContent = "Start";
+        startLabel.appendChild(startRadio);
+        startLabel.appendChild(startSpan);
+        topRow.appendChild(startLabel);
+        row.appendChild(topRow);
+
+        if (!noPoints) {
+          var scoreWrap = document.createElement("div");
+          scoreWrap.style.marginTop = "8px";
+          var scoreLbl = document.createElement("label");
+          scoreLbl.textContent = "Score";
+          var scoreInp = document.createElement("input");
+          scoreInp.type = "number";
+          scoreInp.name = "score";
+          scoreInp.step = "any";
+          scoreInp.inputMode = "decimal";
+          scoreInp.placeholder = "Enter score...";
+          scoreInp.setAttribute("data-score-input", "");
+          scoreWrap.appendChild(scoreLbl);
+          scoreWrap.appendChild(scoreInp);
+          row.appendChild(scoreWrap);
+        } else {
+          var hiddenScore = document.createElement("input");
+          hiddenScore.type = "hidden";
+          hiddenScore.name = "score";
+          hiddenScore.value = "";
+          row.appendChild(hiddenScore);
+        }
+
+        var roleInput = document.createElement("input");
+        roleInput.type = "hidden";
+        roleInput.name = "role";
+        roleInput.value = "";
+        var teamInput = document.createElement("input");
+        teamInput.type = "hidden";
+        teamInput.name = "team";
+        teamInput.value = "";
+        row.appendChild(roleInput);
+        row.appendChild(teamInput);
+
+        rowsContainer.appendChild(row);
+        nameInput.focus();
+      });
+    }
+
+    refreshLeaders();
+  }
+
+  // 15. Mark BG Stats pushed beacon ([data-mark-pushed-url])
+  document.querySelectorAll("[data-mark-pushed-url]").forEach(function (link) {
+    link.addEventListener("click", function () {
+      var url = link.getAttribute("data-mark-pushed-url");
+      if (!url) return;
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(url, "");
+      } else if (typeof window.fetch === "function") {
+        fetch(url, { method: "POST", keepalive: true, credentials: "same-origin" });
+      }
+      var pill = document.querySelector("[data-bgstats-status-pill]");
+      if (pill) {
+        pill.textContent = "Sent to BG Stats";
+        pill.classList.add("pill-success");
+      }
+    });
+  });
 })();

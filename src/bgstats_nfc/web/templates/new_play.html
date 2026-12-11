@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if prompt == "start_timer" %}
+<section class="card card-highlight-warning">
+  <div class="pill-row">
+    <span class="pill pill-warning">Table Start Tapped</span>
+  </div>
+  <strong>No game was staged yet.</strong> Pick a game below to start the timer immediately, or tap a game box first.
+</section>
+{% elif prompt == "end_timer" %}
+<section class="card card-highlight-warning">
+  <div class="pill-row">
+    <span class="pill pill-warning">Table End Tapped</span>
+  </div>
+  <strong>No active session was running.</strong> Enter your play details below to go straight to the Scorecard.
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Tagless / Ad-Hoc Play</span>
+  </div>
+  <h1>Log a Play</h1>
+  <p class="small muted">Play an unowned game, a friend's copy, or any library game without scanning a sticker.</p>
+
+  <div class="tabs" style="grid-template-columns: repeat(2, 1fr);" role="tablist">
+    <button
+      type="button"
+      class="tab-btn {% if active_tab == 'adhoc' %}active{% endif %}"
+      data-tab-target="adhoc"
+      data-play-source-tab="adhoc"
+    >Unowned / Search</button>
+    <button
+      type="button"
+      class="tab-btn {% if active_tab == 'library' %}active{% endif %}"
+      data-tab-target="library"
+      data-play-source-tab="library"
+    >My Library</button>
+  </div>
+
+  <form id="new-play-form" method="post" action="/plays/new" class="stack">
+    <input type="hidden" id="new-play-source-mode" name="source_mode" value="{{ active_tab }}">
+
+    <div class="tab-panel {% if active_tab == 'adhoc' %}active{% endif %}" data-tab-panel="adhoc">
+      <div class="stack">
+        <div class="autocomplete-wrap">
+          <label for="game-name">Game Name</label>
+          <input
+            id="game-name"
+            name="name"
+            type="text"
+            placeholder="e.g. Azul"
+            autocomplete="off"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            aria-controls="game-name-suggestions"
+          >
+          <div id="game-name-suggestions" class="autocomplete-menu" role="listbox" hidden></div>
+          <p id="game-name-status" class="small muted autocomplete-status" hidden></p>
+        </div>
+
+        <div>
+          <label for="game-bgg-id">BGG Game ID (optional)</label>
+          <input id="game-bgg-id" name="bgg_id" type="number" inputmode="numeric" placeholder="e.g. 230802">
+        </div>
+
+        <label class="checkbox-row">
+          <input id="game-highest-wins" type="checkbox" name="highest_wins" value="true" checked>
+          <span>Highest score wins</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="game-no-points" type="checkbox" name="no_points" value="true">
+          <span>Win/loss only (no numeric points)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input id="adhoc-add-to-library" type="checkbox" name="add_to_library" value="true">
+          <span>Also save this game to my library (tagless)</span>
+        </label>
+
+        <div id="adhoc-shelf-wrap" style="display: none;">
+          <label for="game-shelf-id">Initial Shelf (optional)</label>
+          <select id="game-shelf-id" name="shelf_id">
+            <option value="">-- Unassigned --</option>
+            {% for s in shelves %}
+            <option value="{{ s.shelf_id }}">{{ s.name }}{% if s.room %} ({{ s.room }}){% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="tab-panel {% if active_tab == 'library' %}active{% endif %}" data-tab-panel="library">
+      <div class="stack">
+        <div>
+          <label for="library-game-id">Choose Library Game</label>
+          <select id="library-game-id" name="library_game_id">
+            <option value="">-- Select a game --</option>
+            {% for g in games %}
+            <option value="{{ g.game_id }}">
+              {{ g.name }}{% if g.shelf_name %} ({{ g.shelf_name }}){% endif %}
+            </option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if not games %}
+        <p class="small muted">No games in your library yet — use the Unowned / Search tab.</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <div>
+      <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+        <label style="margin-bottom: 0;">Players</label>
+        <a href="/players" class="small" style="flex: 0 0 auto;">Manage Players</a>
+      </div>
+      <div class="chip-grid" data-player-chip-container>
+        {% for p in players %}
+        <label class="player-chip">
+          <input type="checkbox" name="player_ids" value="{{ p.player_id }}" {% if p.is_default %}checked{% endif %}>
+          <span>{{ p.name }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {% if not players %}
+      <p class="small muted" data-no-players-hint style="margin: 6px 0 0;">No saved players yet — add one below.</p>
+      {% endif %}
+    </div>
+
+    <div class="inline-add-row" data-inline-add-player>
+      <input type="text" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
+      <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+    </div>
+
+    <div>
+      <label for="play-location">Play Location</label>
+      <input id="play-location" name="location" type="text" value="{{ default_play_location }}" placeholder="Home">
+    </div>
+
+    <details>
+      <summary>Board / Notes (Optional)</summary>
+      <div class="stack" style="margin-top: 10px;">
+        <div>
+          <label for="play-board">Board / Variant</label>
+          <input id="play-board" name="board" type="text" placeholder="e.g. Base Map">
+        </div>
+        <div>
+          <label for="play-comments">Comments</label>
+          <textarea id="play-comments" name="comments" rows="2" placeholder="Optional play notes"></textarea>
+        </div>
+      </div>
+    </details>
+
+    <div class="stack" style="margin-top: 6px;">
+      {% if preferred_mode == "scorecard" %}
+      <button type="submit" name="action" value="scorecard" class="btn btn-success btn-block">
+        Continue to Scorecard
+      </button>
+      <div class="row">
+        <button type="submit" name="action" value="start" class="btn btn-primary">Start Timer Now</button>
+        <button type="submit" name="action" value="stage" class="btn btn-secondary">Stage for Table</button>
+      </div>
+      {% elif prompt == "start_timer" %}
+      <button type="submit" name="action" value="start" class="btn btn-success btn-block">
+        Start Timer Now
+      </button>
+      <div class="row">
+        <button type="submit" name="action" value="stage" class="btn btn-primary">Stage for Table</button>
+        <button type="submit" name="action" value="scorecard" class="btn btn-secondary">Enter Scores Now</button>
+      </div>
+      {% else %}
+      <button type="submit" name="action" value="stage" class="btn btn-primary btn-block">
+        Stage for Table Timer
+      </button>
+      <div class="row">
+        <button type="submit" name="action" value="start" class="btn btn-success">Start Timer Now</button>
+        <button type="submit" name="action" value="scorecard" class="btn btn-secondary">Enter Scores Now</button>
+      </div>
+      {% endif %}
+    </div>
+  </form>
+</section>
+
+{% endblock %}

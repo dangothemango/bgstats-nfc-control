@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if event == "stopped" %}
+<section class="card card-highlight-success">
+  <strong>Timer Stopped:</strong> Play time calculated ({{ suggested_duration }} min). Enter scores below!
+</section>
+{% elif event == "stopped_without_start" %}
+<section class="card card-highlight-warning">
+  <strong>Ready to Score:</strong> Table Start wasn't tapped, so duration defaulted to 0 min (editable below).
+</section>
+{% elif event == "already_scoring" %}
+<section class="card">
+  <strong>Scorecard Ready:</strong> Finish entering player scores below.
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="pill-row">
+    <span class="pill pill-accent">Scorecard</span>
+    {% if session.no_points %}
+    <span class="pill">Win / Loss Only</span>
+    {% elif session.highest_wins %}
+    <span class="pill">Highest Wins</span>
+    {% else %}
+    <span class="pill">Lowest Wins</span>
+    {% endif %}
+  </div>
+  <h1>{{ session.game_name }}</h1>
+
+  {% if available_players is defined %}
+  <details style="margin-top: 4px;">
+    <summary>+ Add Player to This Play</summary>
+    <div class="stack" style="margin-top: 10px;">
+      {% if available_players %}
+      <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row">
+        <input type="hidden" name="next" value="/sessions/{{ session.session_id }}/scorecard">
+        <select name="player_id" aria-label="Add saved player">
+          {% for p in available_players %}
+          <option value="{{ p.player_id }}">{{ p.name }}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Add Saved</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row">
+        <input type="hidden" name="next" value="/sessions/{{ session.session_id }}/scorecard">
+        <input name="guest_name" type="text" placeholder="Add guest player name..." autocomplete="off">
+        <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Guest</button>
+      </form>
+    </div>
+  </details>
+  {% endif %}
+</section>
+
+<form
+  method="post"
+  action="/sessions/{{ session.session_id }}/complete"
+  class="stack"
+  data-scorecard-form
+  data-highest-wins="{{ 'true' if session.highest_wins else 'false' }}"
+  data-no-points="{{ 'true' if session.no_points else 'false' }}"
+>
+  <section class="card">
+    <div class="row">
+      <div>
+        <label for="sc-duration">Duration (Minutes)</label>
+        <input id="sc-duration" name="duration_min" type="number" min="0" inputmode="numeric" value="{{ suggested_duration }}">
+      </div>
+      <div>
+        <label for="sc-location">Location</label>
+        <input id="sc-location" name="location" type="text" value="{{ session.location }}">
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+      <h2 style="margin: 0;">Players &amp; Scores</h2>
+      <button type="button" class="btn btn-secondary btn-sm" data-add-scorecard-row style="flex: 0 0 auto;">+ Add Row</button>
+    </div>
+
+    <div class="stack" data-scorecard-rows>
+      {% if session.players %}
+        {% for p in session.players %}
+        <div class="scorecard-row" data-scorecard-row>
+          <input type="hidden" name="player_id" value="{{ p.player_id or '' }}">
+          <input type="hidden" name="source_player_id" value="{{ p.source_player_id }}">
+          <div class="row" style="justify-content: space-between;">
+            <input
+              type="text"
+              name="player_name"
+              value="{{ p.name }}"
+              placeholder="Player name"
+              style="font-weight: 600;"
+              required
+            >
+            <label class="winner-toggle">
+              <input type="checkbox" name="winner_idx" value="{{ loop.index0 }}" {% if p.winner %}checked{% endif %} data-winner-checkbox>
+              <span>Winner</span>
+            </label>
+            <label class="winner-toggle">
+              <input type="radio" name="start_player_idx" value="{{ loop.index0 }}" {% if p.start_player %}checked{% endif %}>
+              <span>Start</span>
+            </label>
+          </div>
+          {% if not session.no_points %}
+          <div style="margin-top: 8px;">
+            <label>Score</label>
+            <input
+              type="number"
+              name="score"
+              step="any"
+              inputmode="decimal"
+              value="{{ p.score if p.score is not none else '' }}"
+              placeholder="Enter score..."
+              data-score-input
+            >
+          </div>
+          {% else %}
+          <input type="hidden" name="score" value="">
+          {% endif %}
+          <details style="margin-top: 6px;">
+            <summary>Role / Team (Optional)</summary>
+            <div class="row" style="margin-top: 8px;">
+              <input type="text" name="role" value="{{ p.role }}" placeholder="Role / faction">
+              <input type="text" name="team" value="{{ p.team or '' }}" placeholder="Team">
+            </div>
+          </details>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="scorecard-row" data-scorecard-row>
+          <input type="hidden" name="player_id" value="">
+          <input type="hidden" name="source_player_id" value="">
+          <div class="row" style="justify-content: space-between;">
+            <input
+              type="text"
+              name="player_name"
+              value=""
+              placeholder="Player name"
+              style="font-weight: 600;"
+            >
+            <label class="winner-toggle">
+              <input type="checkbox" name="winner_idx" value="0" data-winner-checkbox>
+              <span>Winner</span>
+            </label>
+            <label class="winner-toggle">
+              <input type="radio" name="start_player_idx" value="0">
+              <span>Start</span>
+            </label>
+          </div>
+          {% if not session.no_points %}
+          <div style="margin-top: 8px;">
+            <label>Score</label>
+            <input
+              type="number"
+              name="score"
+              step="any"
+              inputmode="decimal"
+              placeholder="Enter score..."
+              data-score-input
+            >
+          </div>
+          {% else %}
+          <input type="hidden" name="score" value="">
+          {% endif %}
+          <details style="margin-top: 6px;">
+            <summary>Role / Team (Optional)</summary>
+            <div class="row" style="margin-top: 8px;">
+              <input type="text" name="role" value="" placeholder="Role / faction">
+              <input type="text" name="team" value="" placeholder="Team">
+            </div>
+          </details>
+        </div>
+      {% endif %}
+    </div>
+
+    <details style="margin-top: 12px;">
+      <summary>Board / Comments</summary>
+      <div class="stack" style="margin-top: 10px;">
+        <div>
+          <label for="sc-board">Board / Variant</label>
+          <input id="sc-board" name="board" type="text" value="{{ session.board }}" placeholder="Optional board or expansion">
+        </div>
+        <div>
+          <label for="sc-comments">Comments</label>
+          <textarea id="sc-comments" name="comments" rows="2" placeholder="Optional play notes">{{ session.comments }}</textarea>
+        </div>
+      </div>
+    </details>
+
+    <button type="submit" class="btn btn-success btn-block" style="margin-top: 16px;">
+      Save &amp; Prepare BG Stats
+    </button>
+  </section>
+</form>
+
+<section class="card">
+  <div class="stack">
+    {% if session.started_at %}
+    <form method="post" action="/sessions/{{ session.session_id }}/resume">
+      <button type="submit" class="btn btn-secondary btn-block btn-sm">Resume Timer</button>
+    </form>
+    {% endif %}
+    <form
+      method="post"
+      action="/sessions/{{ session.session_id }}/cancel"
+      data-confirm="Discard this play session?"
+    >
+      <button type="submit" class="btn btn-danger btn-block btn-sm">Cancel Play</button>
+    </form>
+  </div>
+</section>
+
+{% endblock %}

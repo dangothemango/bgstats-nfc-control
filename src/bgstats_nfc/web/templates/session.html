@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if event == "started" %}
+<section class="card card-highlight-success">
+  <strong>Timer Started:</strong> Game clock is running. Tap your <strong>Table End</strong> sticker when finished!
+</section>
+{% elif event == "resumed" %}
+<section class="card card-highlight-success">
+  <strong>Timer Resumed:</strong> Back in action.
+</section>
+{% elif event == "paused" %}
+<section class="card card-highlight-warning">
+  <strong>Timer Paused:</strong> Elapsed time preserved.
+</section>
+{% elif event == "already_running" %}
+<section class="card card-highlight-success">
+  <strong>Already Running:</strong> Your game timer is still ticking.
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="pill-row">
+    {% if session.status == "RUNNING" %}
+    <span class="pill pill-success">Timer Running</span>
+    {% elif session.status == "PAUSED" %}
+    <span class="pill pill-warning">Paused</span>
+    {% else %}
+    <span class="pill pill-accent">Staged for Table</span>
+    {% endif %}
+    <span class="pill">{{ session.location }}</span>
+  </div>
+
+  <h1>{{ session.game_name }}</h1>
+
+  <div
+    class="timer-display mono"
+    data-session-timer
+    data-status="{{ session.status }}"
+    data-started-at="{{ session.started_at or '' }}"
+    data-paused-seconds="{{ session.paused_seconds }}"
+    data-paused-at="{{ session.paused_at or '' }}"
+    data-ended-at="{{ session.ended_at or '' }}"
+  >{% set hrs = elapsed_seconds // 3600 %}{% set mins = (elapsed_seconds % 3600) // 60 %}{% set secs = elapsed_seconds % 60 %}{{ "%02d:%02d:%02d" | format(hrs, mins, secs) }}</div>
+
+  {% if session.status == "STAGED" %}
+  <p class="small muted">Tap your <strong>Table Start</strong> NFC sticker to begin, or press Start below.</p>
+  {% endif %}
+
+  <div class="stack" style="margin-top: 14px;">
+    {% if session.status == "STAGED" %}
+    <form method="post" action="/sessions/{{ session.session_id }}/start">
+      <button type="submit" class="btn btn-success btn-block">Start Timer</button>
+    </form>
+    <form method="post" action="/sessions/{{ session.session_id }}/stop">
+      <button type="submit" class="btn btn-secondary btn-block">Skip Timer &amp; Enter Scores</button>
+    </form>
+    {% elif session.status == "RUNNING" %}
+    <div class="row">
+      <form method="post" action="/sessions/{{ session.session_id }}/pause">
+        <button type="submit" class="btn btn-secondary btn-block">Pause</button>
+      </form>
+      <form method="post" action="/sessions/{{ session.session_id }}/stop">
+        <button type="submit" class="btn btn-primary btn-block">Stop &amp; Score</button>
+      </form>
+    </div>
+    {% elif session.status == "PAUSED" %}
+    <div class="row">
+      <form method="post" action="/sessions/{{ session.session_id }}/resume">
+        <button type="submit" class="btn btn-success btn-block">Resume</button>
+      </form>
+      <form method="post" action="/sessions/{{ session.session_id }}/stop">
+        <button type="submit" class="btn btn-primary btn-block">Stop &amp; Score</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <h2>Players ({{ session.players | length }})</h2>
+  {% if session.players %}
+    {% for p in session.players %}
+    <div class="list-item">
+      <div class="list-title">{{ p.name }}</div>
+      <form method="post" action="/sessions/{{ session.session_id }}/players/{{ loop.index0 }}/remove">
+        <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
+        <button type="submit" class="btn btn-secondary btn-sm">Remove</button>
+      </form>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">No players added yet — add players below or on the Scorecard.</p>
+  {% endif %}
+
+  {% if available_players %}
+  <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row" style="margin-top: 12px;">
+    <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
+    <select name="player_id" aria-label="Add saved player">
+      {% for p in available_players %}
+      <option value="{{ p.player_id }}">{{ p.name }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Add Saved</button>
+  </form>
+  {% endif %}
+
+  <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row" style="margin-top: 10px;">
+    <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
+    <input name="guest_name" type="text" placeholder="Add one-off guest name..." autocomplete="off">
+    <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Guest</button>
+  </form>
+</section>
+
+<section class="card">
+  <form
+    method="post"
+    action="/sessions/{{ session.session_id }}/cancel"
+    data-confirm="Cancel this active play session?"
+  >
+    <button type="submit" class="btn btn-danger btn-block btn-sm">Cancel Play Session</button>
+  </form>
+</section>
+
+{% endblock %}

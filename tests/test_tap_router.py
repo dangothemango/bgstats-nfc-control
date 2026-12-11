@@ -5,6 +5,7 @@ from __future__ import annotations
 from bgstats_nfc.models import TagRecord
 from bgstats_nfc.repo import NfcRepository
 from bgstats_nfc.services.registration import RegistrationService
+from bgstats_nfc.services.session_service import SessionService
 from bgstats_nfc.services.tap_router import TapRouter
 
 
@@ -97,11 +98,62 @@ def test_shelf_mode_lifecycle_sliding_timeout_switch_and_toggle(repo: NfcReposit
     assert res_expired.redirect_url == f"/games/{game_1.game_id}"
 
 
-def test_action_tag_routing(repo: NfcRepository) -> None:
+def test_action_tag_routing_table_timers(repo: NfcRepository) -> None:
+    clock = FakeClock(initial=10_000)
     reg = RegistrationService(repo)
-    router = TapRouter(repo)
-    reg.register_action_tag("tblstart", action_type="START_TIMER")
+    sessions = SessionService(repo, clock=clock)
+    router = TapRouter(repo, clock=clock, session_service=sessions)
 
-    res = router.handle_tap("tblstart", "owner")
-    assert res.kind == "ACTION"
-    assert res.redirect_url == "/view/action/START_TIMER"
+    reg.register_action_tag("tblstart", action_type="START_TIMER")
+    reg.register_action_tag("tblend01", action_type="END_TIMER")
+    game = reg.register_game_tag("game0001", name="Cascadia", bgg_id=295947)
+
+    # 1. No active session -> prompts to pick/enter a game
+    res_no_start = router.handle_tap("tblstart", "owner")
+    assert res_no_start.kind == "TABLE_NO_SESSION"
+    assert res_no_start.redirect_url == "/plays/new?prompt=start_timer"
+
+    res_no_end = router.handle_tap("tblend01", "owner")
+    assert res_no_end.kind == "TABLE_NO_SESSION"
+    assert res_no_end.redirect_url == "/plays/new?mode=scorecard&prompt=end_timer"
+
+    # 2. Staged session -> Table Start starts timer
+    staged = sessions.create_session_for_game("owner", game, mode="stage")
+    res_start = router.handle_tap("tblstart", "owner")
+    assert res_start.kind == "TIMER_STARTED"
+    assert res_start.redirect_url == f"/sessions/{staged.session_id}?event=started"
+
+    # 3. Table Start while already running -> idempotent TIMER_ALREADY_RUNNING
+    clock.advance(45)
+    res_again = router.handle_tap("tblstart", "owner")
+    assert res_again.kind == "TIMER_ALREADY_RUNNING"
+    assert res_again.redirect_url == f"/sessions/{staged.session_id}?event=already_running"
+
+    # 4. Paused session -> Table Start resumes timer
+    sessions.pause_session(staged.session_id)
+    clock.advance(30)
+    res_resume = router.handle_tap("tblstart", "owner")
+    assert res_resume.kind == "TIMER_RESUMED"
+    assert res_resume.redirect_url == f"/sessions/{staged.session_id}?event=resumed"
+
+    # 5. Advance 75s (total active 120s -> 2 min) and tap Table End -> Scorecard
+    clock.advance(75)
+    res_end = router.handle_tap("tblend01", "owner")
+    assert res_end.kind == "TIMER_STOPPED"
+    assert res_end.redirect_url == f"/sessions/{staged.session_id}/scorecard?event=stopped"
+    assert res_end.metadata["duration_min"] == 2
+
+    # 6. Tapping Table End again while already SCORING stays on scorecard
+    res_end_again = router.handle_tap("tblend01", "owner")
+    assert res_end_again.kind == "TIMER_STOPPED"
+    assert res_end_again.redirect_url == (
+        f"/sessions/{staged.session_id}/scorecard?event=already_scoring"
+    )
+
+    # 7. Staged session tapped straight to Table End -> stopped_without_start
+    staged2 = sessions.create_session_for_game("owner", game, mode="stage")
+    res_skip = router.handle_tap("tblend01", "owner")
+    assert res_skip.kind == "TIMER_STOPPED"
+    assert res_skip.redirect_url == (
+        f"/sessions/{staged2.session_id}/scorecard?event=stopped_without_start"
+    )

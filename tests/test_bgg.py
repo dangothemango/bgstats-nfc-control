@@ -233,8 +233,9 @@ def test_bgg_client_get_game_artwork_fetches_caches_and_handles_errors() -> None
 
     assert BggClient(fetcher=_http_401).get_game_artwork(295947) is None
     assert (
-        BggClient(fetcher=lambda _u, _h, _t: (_ for _ in ()).throw(urllib.error.URLError("net")))
-        .get_game_artwork(295947)
+        BggClient(
+            fetcher=lambda _u, _h, _t: (_ for _ in ()).throw(urllib.error.URLError("net"))
+        ).get_game_artwork(295947)
         is None
     )
     assert BggClient(fetcher=lambda _u, _h, _t: b"<items><bad").get_game_artwork(295947) is None

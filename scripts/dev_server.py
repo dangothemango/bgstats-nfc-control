@@ -13,6 +13,7 @@ from bgstats_nfc.config import Settings
 from bgstats_nfc.models import TagRecord
 from bgstats_nfc.repo import NfcRepository
 from bgstats_nfc.services.registration import RegistrationService
+from bgstats_nfc.services.session_service import SessionService
 from bgstats_nfc.web.app import create_app
 
 
@@ -46,8 +47,10 @@ def create_local_table(table_name: str, region: str) -> None:
 
 
 def seed_sample_data(repo: NfcRepository) -> None:
-    """Populate sample shelves, games, and an unregistered tag for local testing."""
+    """Populate sample shelves, games, players, table tags, and an unregistered tag."""
     reg = RegistrationService(repo)
+    sessions = SessionService(repo)
+
     shelf_a = reg.register_shelf_tag(
         "shelf001", name="Kallax A1", room="Game Room", notes="Top cube"
     )
@@ -66,7 +69,13 @@ def seed_sample_data(repo: NfcRepository) -> None:
         bgg_id=266192,
         shelf_id=shelf_b.shelf_id,
     )
+    reg.register_action_tag("tblstart", action_type="START_TIMER")
+    reg.register_action_tag("tblend01", action_type="END_TIMER")
     repo.upsert_tag(TagRecord(tag_id="demo0001", status="UNREGISTERED", batch_id="demo"))
+
+    sessions.create_player("Dan", is_default=True)
+    sessions.create_player("Alex", is_default=False)
+    sessions.create_player("Sam", is_default=False)
 
 
 def main() -> None:
@@ -107,10 +116,13 @@ def main() -> None:
         else:
             print(f"Dashboard (auth off): http://{args.host}:{args.port}/")
         if not args.empty:
-            print("Sample tags:")
+            print("Sample URLs:")
             print(f"  Unregistered : http://{args.host}:{args.port}/t/demo0001")
             print(f"  Shelf A1     : http://{args.host}:{args.port}/t/shelf001")
             print(f"  Game Cascadia: http://{args.host}:{args.port}/t/game0001")
+            print(f"  Table Start  : http://{args.host}:{args.port}/t/tblstart")
+            print(f"  Table End    : http://{args.host}:{args.port}/t/tblend01")
+            print(f"  Tagless Play : http://{args.host}:{args.port}/plays/new")
         print()
         uvicorn.run(app, host=args.host, port=args.port)
 

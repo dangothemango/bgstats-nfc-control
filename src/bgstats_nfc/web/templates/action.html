@@ -1,16 +1,29 @@
 {% extends "base.html" %}
 {% block content %}
 
-<section class="card">
+<section class="card card-highlight-success">
   <div class="pill-row">
     <span class="pill pill-accent">Table Action</span>
     <span class="pill mono">{{ action_type }}</span>
   </div>
   <h1>Table Action Tag Registered</h1>
+  {% if action_type == "START_TIMER" %}
   <p class="muted">
-    This sticker is bound to <strong>{{ action_type }}</strong>. Live table start/end play timers and the mobile scorecard arrive in Phase 2.
+    This sticker is bound to <strong>Table Start Timer</strong>. Stage any game first (or tap this sticker directly to pick a game), then tap it on your table to start or resume the timer.
   </p>
-  <a href="/" class="btn btn-primary btn-block" style="margin-top: 14px;">Back to Home</a>
+  {% elif action_type == "END_TIMER" %}
+  <p class="muted">
+    This sticker is bound to <strong>Table End Timer</strong>. Tapping it stops your active play timer and opens the Scorecard ready for BG Stats export.
+  </p>
+  {% else %}
+  <p class="muted">
+    This sticker is bound to <strong>{{ action_type }}</strong>.
+  </p>
+  {% endif %}
+  <div class="stack" style="margin-top: 14px;">
+    <a href="/plays/new" class="btn btn-primary btn-block">Log or Stage a Play</a>
+    <a href="/" class="btn btn-secondary btn-block">Back to Home</a>
+  </div>
 </section>
 
 {% endblock %}

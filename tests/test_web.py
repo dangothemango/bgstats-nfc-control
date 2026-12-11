@@ -200,7 +200,10 @@ def test_bearer_api_routes(repo: NfcRepository) -> None:
 
     assert client.get("/api/games", headers=headers).json() == {"games": []}
     assert client.get("/api/shelves", headers=headers).json() == {"shelves": []}
-    assert client.get("/api/state", headers=headers).json() == {"shelf_mode": None}
+    assert client.get("/api/state", headers=headers).json() == {
+        "shelf_mode": None,
+        "active_session": None,
+    }
 
 
 def test_secret_resolver_caches_and_handles_missing() -> None:
@@ -928,3 +931,252 @@ def test_settings_theme_selector_persists_cookie(repo: NfcRepository) -> None:
     )
     assert r_set_classic.status_code == 303
     assert 'data-theme="classic"' in client.get("/").text
+
+
+def test_players_management_and_inline_api(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Create default player via HTML form
+    r_add = client.post(
+        "/players",
+        data={"name": "Dan", "is_default": "true"},
+        follow_redirects=False,
+    )
+    assert r_add.status_code == 303
+    assert r_add.headers["location"] == "/players"
+
+    # Inline JSON player creation (used by + Add chip widget)
+    r_api_add = client.post(
+        "/api/players",
+        json={"name": "Alex", "is_default": False},
+    )
+    assert r_api_add.status_code == 200
+    alex_id = r_api_add.json()["player"]["player_id"]
+
+    r_players = client.get("/players")
+    assert r_players.status_code == 200
+    assert "Dan" in r_players.text
+    assert "Alex" in r_players.text
+
+    # Toggle default and rename Alex
+    r_toggle = client.post(f"/players/{alex_id}/toggle-default", follow_redirects=False)
+    assert r_toggle.status_code == 303
+    assert repo.get_player(alex_id).is_default is True  # type: ignore[union-attr]
+
+    assert (
+        client.post(
+            f"/players/{alex_id}/edit",
+            data={"name": "Alex M.", "is_default": "true"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    assert repo.get_player(alex_id).name == "Alex M."  # type: ignore[union-attr]
+
+    # Archive & restore
+    r_arch = client.post(
+        f"/players/{alex_id}/archive",
+        data={"active": "false"},
+        follow_redirects=False,
+    )
+    assert r_arch.status_code == 303
+    assert "show_archived=1" in r_arch.headers["location"]
+    assert len(repo.list_players(include_inactive=False)) == 1
+
+    client.post(f"/players/{alex_id}/archive", data={"active": "true"}, follow_redirects=False)
+    assert len(repo.list_players(include_inactive=False)) == 2
+
+
+def test_full_phase2_table_timer_scorecard_and_bgstats_push(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Register table START_TIMER & END_TIMER tags + a game tag
+    client.post(
+        "/register/tblstart/action",
+        data={"action_type": "START_TIMER"},
+        follow_redirects=False,
+    )
+    client.post(
+        "/register/tblend01/action",
+        data={"action_type": "END_TIMER"},
+        follow_redirects=False,
+    )
+    r_game = client.post(
+        "/register/gm000001/game",
+        data={"name": "Cascadia", "bgg_id": "295947", "highest_wins": "true"},
+        follow_redirects=False,
+    )
+    game_id = r_game.headers["location"].split("/")[-1]
+
+    # Add two players (one default)
+    r_p1 = client.post("/api/players", json={"name": "Dan", "is_default": True})
+    p1_id = r_p1.json()["player"]["player_id"]
+    p1_spid = r_p1.json()["player"]["source_player_id"]
+
+    # Game landing page shows Phase 2 player chips & staging buttons
+    r_landing = client.get(f"/games/{game_id}")
+    assert r_landing.status_code == 200
+    assert "Stage for Table Timer" in r_landing.text
+    assert "Coming in Phase 2" not in r_landing.text
+
+    # Stage play session from Game Landing Page
+    r_stage = client.post(
+        f"/games/{game_id}/sessions",
+        data={"player_ids": [p1_id], "location": "Game Room", "action": "stage"},
+        follow_redirects=False,
+    )
+    assert r_stage.status_code == 303
+    session_id = r_stage.headers["location"].split("/")[-1]
+
+    # Active session banner appears on Home, and is hidden on its own timer/scorecard pages
+    r_home = client.get("/")
+    assert 'class="session-banner"' in r_home.text
+    assert "Staged Play:" in r_home.text
+    assert "Cascadia" in r_home.text
+    assert 'class="session-banner"' not in client.get(f"/sessions/{session_id}").text
+
+    # Theme cookie applies cleanly to Phase 2 pages
+    client.post("/settings/theme", data={"theme": "8bit"}, follow_redirects=False)
+    assert 'data-theme="8bit"' in client.get("/players").text
+    assert 'data-theme="8bit"' in client.get("/plays/new").text
+
+    # Tap Table Start NFC tag -> redirects to live session timer
+    r_tap_start = client.get("/t/tblstart", follow_redirects=False)
+    assert r_tap_start.status_code == 303
+    assert r_tap_start.headers["location"] == f"/sessions/{session_id}?event=started"
+
+    # Pause & resume via session routes
+    assert client.post(f"/sessions/{session_id}/pause", follow_redirects=False).status_code == 303
+    assert repo.get_session(session_id).status == "PAUSED"  # type: ignore[union-attr]
+    assert client.post(f"/sessions/{session_id}/resume", follow_redirects=False).status_code == 303
+    assert repo.get_session(session_id).status == "RUNNING"  # type: ignore[union-attr]
+
+    # Add a one-off guest player mid-session
+    r_add_guest = client.post(
+        f"/sessions/{session_id}/players/add",
+        data={"guest_name": "Guest Bob", "next": f"/sessions/{session_id}"},
+        follow_redirects=False,
+    )
+    assert r_add_guest.status_code == 303
+
+    # Tap Table End NFC tag -> redirects to Scorecard
+    r_tap_end = client.get("/t/tblend01", follow_redirects=False)
+    assert r_tap_end.status_code == 303
+    assert r_tap_end.headers["location"].startswith(f"/sessions/{session_id}/scorecard")
+
+    r_scorecard = client.get(f"/sessions/{session_id}/scorecard")
+    assert r_scorecard.status_code == 200
+    assert 'class="session-banner"' not in r_scorecard.text
+    assert "Guest Bob" in r_scorecard.text
+
+    # Submit Scorecard with decimal score (47.5 vs 51)
+    r_complete = client.post(
+        f"/sessions/{session_id}/complete",
+        data={
+            "duration_min": "42",
+            "location": "Game Room",
+            "board": "Base",
+            "comments": "Fun session",
+            "player_name": ["Dan", "Guest Bob"],
+            "player_id": [p1_id, ""],
+            "source_player_id": [p1_spid, "guest-bob-uuid"],
+            "score": ["47.5", "51"],
+            "role": ["", ""],
+            "team": ["", ""],
+            "start_player_idx": "0",
+        },
+        follow_redirects=False,
+    )
+    assert r_complete.status_code == 303
+    assert r_complete.headers["location"] == f"/sessions/{session_id}/done"
+
+    r_done = client.get(f"/sessions/{session_id}/done")
+    assert r_done.status_code == 200
+    assert "https://app.bgstatsapp.com/createPlay.html?data=" in r_done.text
+    assert "42 min" in r_done.text
+    assert "Guest Bob" in r_done.text
+
+    # Mark pushed to BG Stats
+    r_push = client.post(f"/api/sessions/{session_id}/mark-pushed")
+    assert r_push.status_code == 200
+    assert r_push.json()["bgstats_pushed_at"] is not None
+
+    # Play appears in /plays history and game play_count incremented
+    r_history = client.get("/plays")
+    assert r_history.status_code == 200
+    assert "Cascadia" in r_history.text
+    assert "BG Stats" in r_history.text
+    assert repo.get_game(game_id).play_count == 1  # type: ignore[union-attr]
+
+
+def test_tagless_adhoc_play_entry_unowned_and_shortcuts_api(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Visit /plays/new after tapping Table Start with no staged session
+    r_prompt = client.get("/plays/new?prompt=start_timer")
+    assert r_prompt.status_code == 200
+    assert "Table Start Tapped" in r_prompt.text
+
+    # Create ad-hoc unowned play directly to Scorecard (not added to library)
+    r_adhoc = client.post(
+        "/plays/new",
+        data={
+            "source_mode": "adhoc",
+            "name": "Scout",
+            "bgg_id": "291453",
+            "highest_wins": "true",
+            "location": "Friend's House",
+            "action": "scorecard",
+        },
+        follow_redirects=False,
+    )
+    assert r_adhoc.status_code == 303
+    assert r_adhoc.headers["location"].endswith("/scorecard")
+    assert repo.list_games() == []
+
+    adhoc_sid = r_adhoc.headers["location"].split("/")[-2]
+    assert client.post(f"/sessions/{adhoc_sid}/cancel", follow_redirects=False).status_code == 303
+    assert repo.get_active_session("owner") is None
+
+    # Bearer-authenticated iOS Shortcuts JSON API flow
+    headers = {"Authorization": "Bearer test-secret-token"}
+
+    r_no = client.post("/api/table/start", headers=headers)
+    assert r_no.status_code == 200
+    assert r_no.json()["event"] == "no_session"
+
+    r_create = client.post(
+        "/api/sessions",
+        json={"game_name": "Azul", "bgg_id": 230802, "mode": "stage"},
+        headers=headers,
+    )
+    assert r_create.status_code == 200
+    api_sid = r_create.json()["session"]["session_id"]
+
+    r_state = client.get("/api/state", headers=headers)
+    assert r_state.json()["active_session"]["session_id"] == api_sid
+
+    r_start = client.post("/api/table/start", headers=headers)
+    assert r_start.status_code == 200
+    assert r_start.json()["event"] == "started"
+
+    r_end = client.post("/api/table/end", headers=headers)
+    assert r_end.status_code == 200
+    assert r_end.json()["event"] == "stopped"
+    assert r_end.json()["redirect_url"].startswith(f"/sessions/{api_sid}/scorecard")
+
+    r_comp = client.post(
+        f"/api/sessions/{api_sid}/complete",
+        json={
+            "duration_min": 30,
+            "players": [{"name": "Dan", "source_player_id": "p1", "score": 64}],
+        },
+        headers=headers,
+    )
+    assert r_comp.status_code == 200
+    assert r_comp.json()["bgstats_url"].startswith(
+        "https://app.bgstatsapp.com/createPlay.html?data="
+    )

@@ -34,20 +34,84 @@
     No NFC sticker attached yet. Tap any unregistered tag to link it to this game.
   </p>
   {% endif %}
+</section>
 
-  <div class="stack" style="margin-top: 16px;">
-    <a href="{{ bgstats_universal_url }}" class="btn btn-success btn-block">
-      Start New Play in BG Stats
-    </a>
-    <a href="{{ bgstats_scheme_url }}" class="btn btn-secondary btn-block btn-sm">
-      Direct App Link (bgstats://)
-    </a>
-    {% if bgg_url %}
-    <a href="{{ bgg_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-block btn-sm">
-      Open on BoardGameGeek
-    </a>
-    {% endif %}
-  </div>
+<section class="card">
+  <h2>Log a Play</h2>
+  <form method="post" action="/games/{{ game.game_id }}/sessions" class="stack">
+    <div>
+      <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+        <label style="margin-bottom: 0;">Players</label>
+        <a href="/players" class="small" style="flex: 0 0 auto;">Manage Players</a>
+      </div>
+      <div class="chip-grid" data-player-chip-container>
+        {% for p in players %}
+        <label class="player-chip">
+          <input type="checkbox" name="player_ids" value="{{ p.player_id }}" {% if p.is_default %}checked{% endif %}>
+          <span>{{ p.name }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {% if not players %}
+      <p class="small muted" data-no-players-hint style="margin: 6px 0 0;">No saved players yet — add one below.</p>
+      {% endif %}
+    </div>
+
+    <div class="inline-add-row" data-inline-add-player>
+      <input type="text" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
+      <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+    </div>
+
+    <div>
+      <label for="session-location">Play Location</label>
+      <input id="session-location" name="location" type="text" value="{{ default_play_location }}" placeholder="Home">
+    </div>
+
+    <details>
+      <summary>Board / Notes (Optional)</summary>
+      <div class="stack" style="margin-top: 10px;">
+        <div>
+          <label for="session-board">Board / Variant</label>
+          <input id="session-board" name="board" type="text" placeholder="e.g. Base Map">
+        </div>
+        <div>
+          <label for="session-comments">Comments</label>
+          <textarea id="session-comments" name="comments" rows="2" placeholder="Optional play notes"></textarea>
+        </div>
+      </div>
+    </details>
+
+    <div class="stack">
+      <button type="submit" name="action" value="stage" class="btn btn-primary btn-block">
+        Stage for Table Timer
+      </button>
+      <div class="row">
+        <button type="submit" name="action" value="start" class="btn btn-success">
+          Start Timer Now
+        </button>
+        <button type="submit" name="action" value="scorecard" class="btn btn-secondary">
+          Enter Scores Now
+        </button>
+      </div>
+    </div>
+  </form>
+
+  <details style="margin-top: 14px;">
+    <summary>Quick Launch Directly in BG Stats</summary>
+    <div class="stack" style="margin-top: 10px;">
+      <a href="{{ bgstats_universal_url }}" class="btn btn-secondary btn-block btn-sm">
+        Start New Play in BG Stats
+      </a>
+      <a href="{{ bgstats_scheme_url }}" class="btn btn-secondary btn-block btn-sm">
+        Direct App Link (bgstats://)
+      </a>
+      {% if bgg_url %}
+      <a href="{{ bgg_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-block btn-sm">
+        Open on BoardGameGeek
+      </a>
+      {% endif %}
+    </div>
+  </details>
 </section>
 
 <section class="card">
@@ -91,16 +155,6 @@
       <button type="submit" class="btn btn-primary btn-block">Save Changes</button>
     </form>
   </details>
-</section>
-
-<section class="card">
-  <div class="pill-row">
-    <span class="pill">Coming in Phase 2</span>
-  </div>
-  <h2>Session Controls</h2>
-  <p class="small muted">
-    Player selection chips, Table Start/End NFC timers, and a mobile Scorecard feeding directly into BG Stats will live right here.
-  </p>
 </section>
 
 {% endblock %}

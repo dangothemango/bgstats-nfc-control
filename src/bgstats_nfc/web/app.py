@@ -16,11 +16,12 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from bgstats_nfc.config import SecretResolver, Settings
-from bgstats_nfc.models import ActionType, GameRecord, normalize_tag_id
+from bgstats_nfc.models import ActionType, GameRecord, PlaySession, SessionPlayer, normalize_tag_id
 from bgstats_nfc.repo import NfcRepository
 from bgstats_nfc.services.bgg import BggClient, BggSearchResult
 from bgstats_nfc.services.bgstats import build_add_play_url, build_bgg_game_url
 from bgstats_nfc.services.registration import RegistrationService
+from bgstats_nfc.services.session_service import SessionService, SessionStartMode
 from bgstats_nfc.services.sheets_sync import SheetsSyncService
 from bgstats_nfc.services.tap_router import TapRouter
 from bgstats_nfc.web.auth import (
@@ -69,6 +70,40 @@ class ProvisionTagsRequest(BaseModel):
     batch_id: str | None = None
 
 
+class PlayerCreateRequest(BaseModel):
+    name: str
+    is_default: bool = False
+
+
+class PlayerUpdateRequest(BaseModel):
+    name: str | None = None
+    is_default: bool | None = None
+    active: bool | None = None
+
+
+class SessionCreateRequest(BaseModel):
+    game_id: str | None = None
+    game_name: str | None = None
+    bgg_id: int | None = None
+    highest_wins: bool = True
+    no_points: bool = False
+    add_to_library: bool = False
+    shelf_id: str | None = None
+    player_ids: list[str] | None = None
+    location: str | None = None
+    board: str = ""
+    comments: str = ""
+    mode: SessionStartMode = "stage"
+
+
+class SessionCompleteRequest(BaseModel):
+    players: list[SessionPlayer] = Field(default_factory=list)
+    duration_min: int | None = None
+    location: str | None = None
+    board: str = ""
+    comments: str = ""
+
+
 def _parse_optional_int(raw: str | None, field_name: str) -> int | None:
     if raw is None:
         return None
@@ -82,6 +117,34 @@ def _parse_optional_int(raw: str | None, field_name: str) -> int | None:
     if value <= 0:
         raise HTTPException(status_code=400, detail=f"{field_name} must be a positive integer.")
     return value
+
+
+def _parse_optional_non_negative_int(raw: str | None, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        value = int(stripped)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be an integer.") from exc
+    if value < 0:
+        raise HTTPException(status_code=400, detail=f"{field_name} cannot be negative.")
+    return value
+
+
+def _parse_optional_score(raw: str | None) -> int | float | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        val = float(stripped)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid score value: {stripped}") from exc
+    return int(val) if val.is_integer() else val
 
 
 def _parse_optional_str(raw: str | None) -> str | None:
@@ -111,7 +174,7 @@ def create_app(
         token_provider=lambda: cfg.get_bgg_api_token(resolver),
     )
 
-    app = FastAPI(title="BG Stats NFC Control", version="0.1.0")
+    app = FastAPI(title="BG Stats NFC Control", version="0.2.0")
     app.state.settings = cfg
     app.state.repo = active_repo
     app.state.sheets_sync = active_sheets
@@ -144,10 +207,14 @@ def create_app(
             status_code=401,
         )
 
+    def _sessions() -> SessionService:
+        return SessionService(repo=active_repo)
+
     def _router() -> TapRouter:
         return TapRouter(
             repo=active_repo,
             shelf_timeout_seconds=cfg.shelf_mode_timeout_seconds,
+            session_service=_sessions(),
         )
 
     def _registration() -> RegistrationService:
@@ -158,6 +225,28 @@ def create_app(
 
     def _active_shelf_mode():
         return active_repo.get_shelf_mode(cfg.default_user_id)
+
+    def _active_session() -> PlaySession | None:
+        return active_repo.get_active_session(cfg.default_user_id)
+
+    def _render(
+        request: Request,
+        name: str,
+        *,
+        status_code: int = 200,
+        **context: Any,
+    ) -> HTMLResponse:
+        if "shelf_mode" not in context:
+            context["shelf_mode"] = _active_shelf_mode()
+        if "active_session" not in context:
+            context["active_session"] = _active_session()
+        context.setdefault("now_epoch", int(time.time()))
+        return templates.TemplateResponse(
+            request=request,
+            name=name,
+            context=context,
+            status_code=status_code,
+        )
 
     def _ensure_game_artwork(game: GameRecord) -> GameRecord:
         if not game.bgg_id or game.image_url:
@@ -173,6 +262,26 @@ def create_app(
                 }
             )
         )
+
+    def _fetch_bgg_artwork(bgg_id: int | None) -> tuple[str | None, str | None]:
+        if not bgg_id:
+            return (None, None)
+        artwork = active_bgg.get_game_artwork(bgg_id)
+        if artwork is None:
+            return (None, None)
+        return (artwork.image_url or artwork.thumbnail_url, artwork.thumbnail_url)
+
+    def _require_open_session(session_id: str) -> PlaySession:
+        session = active_repo.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return session
+
+    def _session_mode_from_action(action: str) -> SessionStartMode:
+        clean = action.strip().lower()
+        if clean in {"stage", "start", "scorecard"}:
+            return clean  # type: ignore[return-value]
+        raise HTTPException(status_code=400, detail=f"Unsupported session action: {action}")
 
     # ------------------------------------------------------------------
     # Public health & device pairing
@@ -240,24 +349,18 @@ def create_app(
             filtered_games = [
                 g
                 for g in filtered_games
-                if q_lower in g.name.lower()
-                or (g.bgg_id is not None and q_lower in str(g.bgg_id))
+                if q_lower in g.name.lower() or (g.bgg_id is not None and q_lower in str(g.bgg_id))
             ]
 
-        shelf_mode = _active_shelf_mode()
-        return templates.TemplateResponse(
-            request=request,
-            name="home.html",
-            context={
-                "title": "BG Stats NFC Control",
-                "shelf_mode": shelf_mode,
-                "shelves": shelves,
-                "games": filtered_games,
-                "all_games_count": len(games),
-                "selected_shelf": selected_shelf,
-                "search_query": search_query or "",
-                "now_epoch": int(time.time()),
-            },
+        return _render(
+            request,
+            "home.html",
+            title="BG Stats NFC Control",
+            shelves=shelves,
+            games=filtered_games,
+            all_games_count=len(games),
+            selected_shelf=selected_shelf,
+            search_query=search_query or "",
         )
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
@@ -265,15 +368,12 @@ def create_app(
         request: Request,
         saved: bool = Query(default=False),
     ) -> HTMLResponse:
-        return templates.TemplateResponse(
-            request=request,
-            name="settings.html",
-            context={
-                "title": "Settings",
-                "themes": THEME_OPTIONS,
-                "saved": saved,
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "settings.html",
+            title="Settings",
+            themes=THEME_OPTIONS,
+            saved=saved,
         )
 
     @app.post("/settings/theme", dependencies=[Depends(require_owner)])
@@ -299,15 +399,12 @@ def create_app(
         status: str | None = Query(default=None),
     ) -> HTMLResponse:
         unregistered_tags = [t for t in active_repo.list_tags() if t.status == "UNREGISTERED"]
-        return templates.TemplateResponse(
-            request=request,
-            name="debug.html",
-            context={
-                "title": "Debug Tools",
-                "unregistered_count": len(unregistered_tags),
-                "status_message": _parse_optional_str(status),
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "debug.html",
+            title="Debug Tools",
+            unregistered_count=len(unregistered_tags),
+            status_message=_parse_optional_str(status),
         )
 
     @app.post("/debug/clear-unregistered-tags", dependencies=[Depends(require_owner)])
@@ -340,6 +437,85 @@ def create_app(
         resp.delete_cookie(key=COOKIE_NAME, path="/")
         return resp
 
+    # ------------------------------------------------------------------
+    # Players
+    # ------------------------------------------------------------------
+
+    @app.get("/players", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
+    def players_page(
+        request: Request,
+        show_archived: bool = Query(default=False),
+        status: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        all_players = active_repo.list_players(include_inactive=True)
+        active_players = [p for p in all_players if p.active]
+        archived_players = [p for p in all_players if not p.active]
+        return _render(
+            request,
+            "players.html",
+            title="Players",
+            players=active_players,
+            archived_players=archived_players,
+            show_archived=show_archived,
+            status_message=_parse_optional_str(status),
+        )
+
+    @app.post("/players", dependencies=[Depends(require_owner)])
+    def players_create_submit(
+        name: str = Form(default=""),
+        is_default: str | None = Form(default=None),
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            _sessions().create_player(name=name, is_default=is_default is not None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target = next if (next and is_safe_redirect(next)) else "/players"
+        return RedirectResponse(url=target, status_code=303)
+
+    @app.post("/players/{player_id}/edit", dependencies=[Depends(require_owner)])
+    def player_edit_submit(
+        player_id: str,
+        name: Annotated[str, Form()],
+        is_default: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            _sessions().update_player(
+                player_id,
+                name=name,
+                is_default=is_default is not None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url="/players", status_code=303)
+
+    @app.post("/players/{player_id}/toggle-default", dependencies=[Depends(require_owner)])
+    def player_toggle_default_submit(player_id: str) -> RedirectResponse:
+        player = active_repo.get_player(player_id)
+        if player is None:
+            raise HTTPException(status_code=404, detail="Player not found")
+        _sessions().update_player(player_id, is_default=not player.is_default)
+        return RedirectResponse(url="/players", status_code=303)
+
+    @app.post("/players/{player_id}/archive", dependencies=[Depends(require_owner)])
+    def player_archive_submit(
+        player_id: str,
+        active: str = Form(default="false"),
+    ) -> RedirectResponse:
+        player = active_repo.get_player(player_id)
+        if player is None:
+            raise HTTPException(status_code=404, detail="Player not found")
+        restore = active.strip().lower() in {"true", "1", "yes"}
+        _sessions().update_player(player_id, active=restore)
+        return RedirectResponse(
+            url="/players?show_archived=1" if not restore else "/players",
+            status_code=303,
+        )
+
+    # ------------------------------------------------------------------
+    # NFC Tag Tap Routing & Registration
+    # ------------------------------------------------------------------
+
     @app.get("/t/{tag_id}", dependencies=[Depends(require_owner)])
     def tap_tag(tag_id: str) -> RedirectResponse:
         try:
@@ -368,19 +544,16 @@ def create_app(
             existing_tag = active_repo.ensure_tag_provisioned(normalized)
         shelves = active_repo.list_shelves()
         untagged_games = [g for g in active_repo.list_games() if not g.tag_id]
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "title": f"Register Tag {normalized}",
-                "tag_id": normalized,
-                "tag_url": _tag_url(normalized),
-                "existing_tag": existing_tag,
-                "shelves": shelves,
-                "untagged_games": untagged_games,
-                "active_tab": tab if tab in {"game", "shelf", "action"} else "game",
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "register.html",
+            title=f"Register Tag {normalized}",
+            tag_id=normalized,
+            tag_url=_tag_url(normalized),
+            existing_tag=existing_tag,
+            shelves=shelves,
+            untagged_games=untagged_games,
+            active_tab=tab if tab in {"game", "shelf", "action"} else "game",
         )
 
     @app.post("/register/{tag_id}/game", dependencies=[Depends(require_owner)])
@@ -458,19 +631,14 @@ def create_app(
         shelf = active_repo.get_shelf(shelf_id)
         if shelf is None:
             raise HTTPException(status_code=404, detail="Shelf not found")
-        shelf_mode = _active_shelf_mode()
-        return templates.TemplateResponse(
-            request=request,
-            name="shelf_mode.html",
-            context={
-                "title": f"Shelf Mode: {shelf.name}",
-                "shelf": shelf,
-                "status": status,
-                "count": count,
-                "switched_from": switched_from,
-                "shelf_mode": shelf_mode,
-                "now_epoch": int(time.time()),
-            },
+        return _render(
+            request,
+            "shelf_mode.html",
+            title=f"Shelf Mode: {shelf.name}",
+            shelf=shelf,
+            status=status,
+            count=count,
+            switched_from=switched_from,
         )
 
     @app.post("/shelf-mode/exit", dependencies=[Depends(require_owner)])
@@ -496,21 +664,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="Game not found")
         game = _ensure_game_artwork(game)
         shelf_record = active_repo.get_shelf(shelf) if shelf else None
-        shelf_mode = _active_shelf_mode()
-        return templates.TemplateResponse(
-            request=request,
-            name="shelved.html",
-            context={
-                "title": f"Shelved: {game.name}",
-                "game": game,
-                "shelf": shelf_record,
-                "prev_id": prev_id or "",
-                "prev_name": prev_name or "",
-                "shelf_mode": shelf_mode,
-                "bgg_url": build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
-                "background_image_url": game.image_url or game.thumbnail_url,
-                "now_epoch": int(time.time()),
-            },
+        return _render(
+            request,
+            "shelved.html",
+            title=f"Shelved: {game.name}",
+            game=game,
+            shelf=shelf_record,
+            prev_id=prev_id or "",
+            prev_name=prev_name or "",
+            bgg_url=build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
+            background_image_url=game.image_url or game.thumbnail_url,
         )
 
     @app.get(
@@ -523,15 +686,12 @@ def create_app(
         if shelf is None:
             raise HTTPException(status_code=404, detail="Shelf not found")
         games = [g for g in active_repo.list_games() if g.shelf_id == shelf.shelf_id]
-        return templates.TemplateResponse(
-            request=request,
-            name="shelf.html",
-            context={
-                "title": f"Shelf: {shelf.name}",
-                "shelf": shelf,
-                "games": games,
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "shelf.html",
+            title=f"Shelf: {shelf.name}",
+            shelf=shelf,
+            games=games,
         )
 
     @app.get(
@@ -540,15 +700,16 @@ def create_app(
         dependencies=[Depends(require_owner)],
     )
     def view_action(request: Request, action_type: str) -> HTMLResponse:
-        return templates.TemplateResponse(
-            request=request,
-            name="action.html",
-            context={
-                "title": f"Table Action: {action_type}",
-                "action_type": action_type,
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "action.html",
+            title=f"Table Action: {action_type}",
+            action_type=action_type,
         )
+
+    # ------------------------------------------------------------------
+    # Games & Play Setup
+    # ------------------------------------------------------------------
 
     @app.get(
         "/games/new",
@@ -556,14 +717,11 @@ def create_app(
         dependencies=[Depends(require_owner)],
     )
     def new_game_page(request: Request) -> HTMLResponse:
-        return templates.TemplateResponse(
-            request=request,
-            name="new_game.html",
-            context={
-                "title": "Add Tagless Game",
-                "shelves": active_repo.list_shelves(),
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "new_game.html",
+            title="Add Tagless Game",
+            shelves=active_repo.list_shelves(),
         )
 
     @app.post("/games/new", dependencies=[Depends(require_owner)])
@@ -598,6 +756,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Game not found")
         game = _ensure_game_artwork(game)
         shelves = active_repo.list_shelves()
+        players = active_repo.list_players(include_inactive=False)
         bgstats_universal = build_add_play_url(
             bgg_id=game.bgg_id,
             location=cfg.default_play_location,
@@ -608,20 +767,49 @@ def create_app(
             location=cfg.default_play_location,
             use_custom_scheme=True,
         )
-        return templates.TemplateResponse(
-            request=request,
-            name="game.html",
-            context={
-                "title": game.name,
-                "game": game,
-                "shelves": shelves,
-                "bgstats_universal_url": bgstats_universal,
-                "bgstats_scheme_url": bgstats_scheme,
-                "bgg_url": build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
-                "background_image_url": game.image_url or game.thumbnail_url,
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "game.html",
+            title=game.name,
+            game=game,
+            shelves=shelves,
+            players=players,
+            default_play_location=cfg.default_play_location,
+            bgstats_universal_url=bgstats_universal,
+            bgstats_scheme_url=bgstats_scheme,
+            bgg_url=build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
+            background_image_url=game.image_url or game.thumbnail_url,
         )
+
+    @app.post("/games/{game_id}/sessions", dependencies=[Depends(require_owner)])
+    async def create_game_session_submit(request: Request, game_id: str) -> RedirectResponse:
+        game = active_repo.get_game(game_id)
+        if game is None:
+            raise HTTPException(status_code=404, detail="Game not found")
+        game = _ensure_game_artwork(game)
+
+        form = await request.form()
+        player_ids = [str(v).strip() for v in form.getlist("player_ids") if str(v).strip()]
+        location = str(form.get("location") or cfg.default_play_location)
+        board = str(form.get("board") or "")
+        comments = str(form.get("comments") or "")
+        mode = _session_mode_from_action(str(form.get("action") or "stage"))
+
+        session = _sessions().create_session_for_game(
+            cfg.default_user_id,
+            game,
+            player_ids=player_ids,
+            location=location,
+            board=board,
+            comments=comments,
+            mode=mode,
+        )
+        target = (
+            f"/sessions/{session.session_id}/scorecard"
+            if mode == "scorecard"
+            else f"/sessions/{session.session_id}"
+        )
+        return RedirectResponse(url=target, status_code=303)
 
     @app.post("/games/{game_id}/shelf", dependencies=[Depends(require_owner)])
     def update_game_shelf_submit(
@@ -684,6 +872,366 @@ def create_app(
         active_repo.put_game(game.model_copy(update=update_fields))
         return RedirectResponse(url=f"/games/{game_id}", status_code=303)
 
+    # ------------------------------------------------------------------
+    # Tagless / Ad-Hoc Plays & Play History
+    # ------------------------------------------------------------------
+
+    @app.get("/plays", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
+    def plays_history_page(request: Request) -> HTMLResponse:
+        completed = active_repo.list_sessions(status="COMPLETED", limit=50)
+        return _render(
+            request,
+            "plays.html",
+            title="Play History",
+            plays=completed,
+        )
+
+    @app.get("/plays/new", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
+    def new_play_page(
+        request: Request,
+        prompt: str | None = Query(default=None),
+        mode: str = Query(default="stage"),
+        tab: str = Query(default="adhoc"),
+    ) -> HTMLResponse:
+        games = active_repo.list_games()
+        shelves = active_repo.list_shelves()
+        players = active_repo.list_players(include_inactive=False)
+        active_tab = tab if tab in {"adhoc", "library"} else "adhoc"
+        return _render(
+            request,
+            "new_play.html",
+            title="Log Play (No Tag)",
+            games=games,
+            shelves=shelves,
+            players=players,
+            default_play_location=cfg.default_play_location,
+            prompt=_parse_optional_str(prompt),
+            preferred_mode=mode if mode in {"stage", "start", "scorecard"} else "stage",
+            active_tab=active_tab,
+        )
+
+    @app.post("/plays/new", dependencies=[Depends(require_owner)])
+    async def new_play_submit(request: Request) -> RedirectResponse:
+        form = await request.form()
+        source_mode = str(form.get("source_mode") or "adhoc").strip().lower()
+        player_ids = [str(v).strip() for v in form.getlist("player_ids") if str(v).strip()]
+        location = str(form.get("location") or cfg.default_play_location)
+        board = str(form.get("board") or "")
+        comments = str(form.get("comments") or "")
+        mode = _session_mode_from_action(str(form.get("action") or "stage"))
+
+        svc = _sessions()
+        if source_mode == "library":
+            library_game_id = _parse_optional_str(str(form.get("library_game_id") or ""))
+            if not library_game_id:
+                raise HTTPException(status_code=400, detail="Please choose a library game.")
+            game = active_repo.get_game(library_game_id)
+            if game is None:
+                raise HTTPException(status_code=404, detail="Selected game not found.")
+            game = _ensure_game_artwork(game)
+            session = svc.create_session_for_game(
+                cfg.default_user_id,
+                game,
+                player_ids=player_ids,
+                location=location,
+                board=board,
+                comments=comments,
+                mode=mode,
+            )
+        else:
+            name = str(form.get("name") or "")
+            raw_bgg = form.get("bgg_id")
+            parsed_bgg_id = _parse_optional_int(
+                str(raw_bgg) if raw_bgg is not None else None,
+                "BGG ID",
+            )
+            highest_wins = form.get("highest_wins") is not None
+            no_points = form.get("no_points") is not None
+            add_to_library = form.get("add_to_library") is not None
+            shelf_id = _parse_optional_str(str(form.get("shelf_id") or ""))
+            image_url, thumbnail_url = _fetch_bgg_artwork(parsed_bgg_id)
+            try:
+                session = svc.create_adhoc_session(
+                    cfg.default_user_id,
+                    game_name=name,
+                    bgg_id=parsed_bgg_id,
+                    highest_wins=highest_wins,
+                    no_points=no_points,
+                    image_url=image_url,
+                    thumbnail_url=thumbnail_url,
+                    player_ids=player_ids,
+                    location=location,
+                    board=board,
+                    comments=comments,
+                    mode=mode,
+                    add_to_library=add_to_library,
+                    shelf_id=shelf_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        target = (
+            f"/sessions/{session.session_id}/scorecard"
+            if mode == "scorecard"
+            else f"/sessions/{session.session_id}"
+        )
+        return RedirectResponse(url=target, status_code=303)
+
+    # ------------------------------------------------------------------
+    # Active Play Session Timers & Scorecard
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/sessions/{session_id}",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def session_detail_page(
+        request: Request,
+        session_id: str,
+        event: str | None = Query(default=None),
+    ) -> Response:
+        session = _require_open_session(session_id)
+        if session.status == "SCORING":
+            return RedirectResponse(
+                url=f"/sessions/{session_id}/scorecard",
+                status_code=303,
+            )
+        if session.status == "COMPLETED":
+            return RedirectResponse(url=f"/sessions/{session_id}/done", status_code=303)
+        if session.status == "CANCELLED":
+            return RedirectResponse(url="/plays", status_code=303)
+
+        svc = _sessions()
+        now_epoch = int(time.time())
+        elapsed_seconds = svc.compute_elapsed_seconds(session, now_epoch)
+        all_players = active_repo.list_players(include_inactive=False)
+        selected_player_ids = {p.player_id for p in session.players if p.player_id}
+        available_players = [p for p in all_players if p.player_id not in selected_player_ids]
+
+        return _render(
+            request,
+            "session.html",
+            title=f"Playing: {session.game_name}",
+            session=session,
+            elapsed_seconds=elapsed_seconds,
+            available_players=available_players,
+            event=_parse_optional_str(event),
+            background_image_url=session.image_url or session.thumbnail_url,
+            hide_session_banner=True,
+        )
+
+    @app.post("/sessions/{session_id}/start", dependencies=[Depends(require_owner)])
+    def session_start_submit(session_id: str) -> RedirectResponse:
+        try:
+            _sessions().start_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url=f"/sessions/{session_id}?event=started", status_code=303)
+
+    @app.post("/sessions/{session_id}/pause", dependencies=[Depends(require_owner)])
+    def session_pause_submit(session_id: str) -> RedirectResponse:
+        try:
+            _sessions().pause_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url=f"/sessions/{session_id}?event=paused", status_code=303)
+
+    @app.post("/sessions/{session_id}/resume", dependencies=[Depends(require_owner)])
+    def session_resume_submit(session_id: str) -> RedirectResponse:
+        try:
+            _sessions().resume_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url=f"/sessions/{session_id}?event=resumed", status_code=303)
+
+    @app.post("/sessions/{session_id}/stop", dependencies=[Depends(require_owner)])
+    def session_stop_submit(session_id: str) -> RedirectResponse:
+        try:
+            _sessions().stop_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(
+            url=f"/sessions/{session_id}/scorecard?event=stopped",
+            status_code=303,
+        )
+
+    @app.post("/sessions/{session_id}/cancel", dependencies=[Depends(require_owner)])
+    def session_cancel_submit(session_id: str) -> RedirectResponse:
+        try:
+            _sessions().cancel_session(session_id, cfg.default_user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/sessions/{session_id}/players/add", dependencies=[Depends(require_owner)])
+    def session_add_player_submit(
+        session_id: str,
+        player_id: str | None = Form(default=None),
+        guest_name: str | None = Form(default=None),
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            _sessions().add_player_to_session(
+                session_id,
+                player_id=_parse_optional_str(player_id),
+                guest_name=_parse_optional_str(guest_name),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target = next if (next and is_safe_redirect(next)) else f"/sessions/{session_id}"
+        return RedirectResponse(url=target, status_code=303)
+
+    @app.post(
+        "/sessions/{session_id}/players/{index}/remove",
+        dependencies=[Depends(require_owner)],
+    )
+    def session_remove_player_submit(
+        session_id: str,
+        index: int,
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            _sessions().remove_player_from_session(session_id, index)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target = next if (next and is_safe_redirect(next)) else f"/sessions/{session_id}"
+        return RedirectResponse(url=target, status_code=303)
+
+    @app.get(
+        "/sessions/{session_id}/scorecard",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def scorecard_page(
+        request: Request,
+        session_id: str,
+        event: str | None = Query(default=None),
+    ) -> Response:
+        session = _require_open_session(session_id)
+        if session.status == "COMPLETED":
+            return RedirectResponse(url=f"/sessions/{session_id}/done", status_code=303)
+        if session.status == "CANCELLED":
+            return RedirectResponse(url="/plays", status_code=303)
+
+        svc = _sessions()
+        now_epoch = int(time.time())
+        if session.duration_min is not None:
+            suggested_duration = session.duration_min
+        elif session.started_at is not None:
+            suggested_duration = svc.compute_duration_minutes(
+                svc.compute_elapsed_seconds(session, now_epoch)
+            )
+        else:
+            suggested_duration = 0
+
+        all_players = active_repo.list_players(include_inactive=False)
+        selected_player_ids = {p.player_id for p in session.players if p.player_id}
+        available_players = [p for p in all_players if p.player_id not in selected_player_ids]
+
+        return _render(
+            request,
+            "scorecard.html",
+            title=f"Scorecard: {session.game_name}",
+            session=session,
+            suggested_duration=suggested_duration,
+            available_players=available_players,
+            event=_parse_optional_str(event),
+            background_image_url=session.image_url or session.thumbnail_url,
+            hide_session_banner=True,
+        )
+
+    @app.post("/sessions/{session_id}/complete", dependencies=[Depends(require_owner)])
+    async def session_complete_submit(request: Request, session_id: str) -> RedirectResponse:
+        _require_open_session(session_id)
+        form = await request.form()
+
+        names = [str(v) for v in form.getlist("player_name")]
+        player_ids = [str(v) for v in form.getlist("player_id")]
+        source_player_ids = [str(v) for v in form.getlist("source_player_id")]
+        scores = [str(v) for v in form.getlist("score")]
+        roles = [str(v) for v in form.getlist("role")]
+        teams = [str(v) for v in form.getlist("team")]
+        winner_indices = {str(v).strip() for v in form.getlist("winner_idx")}
+        start_idx = str(form.get("start_player_idx") or "").strip()
+
+        entries: list[SessionPlayer] = []
+        for idx, raw_name in enumerate(names):
+            clean_name = raw_name.strip()
+            if not clean_name:
+                continue
+            raw_pid = player_ids[idx].strip() if idx < len(player_ids) else ""
+            raw_spid = source_player_ids[idx].strip() if idx < len(source_player_ids) else ""
+            raw_score = scores[idx] if idx < len(scores) else ""
+            raw_role = roles[idx].strip() if idx < len(roles) else ""
+            raw_team = teams[idx].strip() if idx < len(teams) else ""
+
+            entries.append(
+                SessionPlayer(
+                    player_id=raw_pid or None,
+                    name=clean_name,
+                    source_player_id=raw_spid or clean_name,
+                    start_player=(str(idx) == start_idx),
+                    winner=(str(idx) in winner_indices),
+                    score=_parse_optional_score(raw_score),
+                    role=raw_role,
+                    team=raw_team or None,
+                )
+            )
+
+        raw_duration = form.get("duration_min")
+        duration_min = _parse_optional_non_negative_int(
+            str(raw_duration) if raw_duration is not None else None,
+            "Duration",
+        )
+        location = _parse_optional_str(str(form.get("location") or ""))
+        board = str(form.get("board") or "")
+        comments = str(form.get("comments") or "")
+
+        try:
+            completed = _sessions().complete_session(
+                session_id,
+                cfg.default_user_id,
+                player_entries=entries,
+                duration_min=duration_min,
+                location=location,
+                board=board,
+                comments=comments,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return RedirectResponse(url=f"/sessions/{completed.session_id}/done", status_code=303)
+
+    @app.get(
+        "/sessions/{session_id}/done",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def session_done_page(request: Request, session_id: str) -> Response:
+        session = _require_open_session(session_id)
+        if session.status == "CANCELLED":
+            return RedirectResponse(url="/plays", status_code=303)
+        if session.status != "COMPLETED":
+            return RedirectResponse(url=f"/sessions/{session_id}", status_code=303)
+
+        svc = _sessions()
+        bgstats_universal_url, bgstats_scheme_url = svc.build_bgstats_urls(session)
+        return _render(
+            request,
+            "play_done.html",
+            title=f"Play Logged: {session.game_name}",
+            session=session,
+            bgstats_universal_url=bgstats_universal_url,
+            bgstats_scheme_url=bgstats_scheme_url,
+            bgg_url=build_bgg_game_url(session.bgg_id) if session.bgg_id else None,
+            background_image_url=session.image_url or session.thumbnail_url,
+        )
+
+    # ------------------------------------------------------------------
+    # Admin Tag Provisioning & Google Sheets Sync
+    # ------------------------------------------------------------------
+
     def _render_provision_page(
         request: Request,
         *,
@@ -695,16 +1243,12 @@ def create_app(
         recent_tags = all_tags[:50]
 
         has_game_tags = any(
-            t.status == "REGISTERED" and t.tag_type == "GAME" and t.entity_id
-            for t in recent_tags
+            t.status == "REGISTERED" and t.tag_type == "GAME" and t.entity_id for t in recent_tags
         )
         has_shelf_tags = any(
-            t.status == "REGISTERED" and t.tag_type == "SHELF" and t.entity_id
-            for t in recent_tags
+            t.status == "REGISTERED" and t.tag_type == "SHELF" and t.entity_id for t in recent_tags
         )
-        games_by_id = (
-            {g.game_id: g for g in active_repo.list_games()} if has_game_tags else {}
-        )
+        games_by_id = {g.game_id: g for g in active_repo.list_games()} if has_game_tags else {}
         shelves_by_id = (
             {s.shelf_id: s for s in active_repo.list_shelves()} if has_shelf_tags else {}
         )
@@ -732,17 +1276,14 @@ def create_app(
                 }
             )
 
-        return templates.TemplateResponse(
-            request=request,
-            name="provision.html",
-            context={
-                "title": "Provision NFC Tags",
-                "tag_items": tag_items,
-                "generated_tag_id": generated_tag_id,
-                "generated_url": generated_url,
-                "sync_status": sync_status,
-                "shelf_mode": _active_shelf_mode(),
-            },
+        return _render(
+            request,
+            "provision.html",
+            title="Provision NFC Tags",
+            tag_items=tag_items,
+            generated_tag_id=generated_tag_id,
+            generated_url=generated_url,
+            sync_status=sync_status,
         )
 
     @app.get(
@@ -799,7 +1340,11 @@ def create_app(
     def admin_sync_sheets() -> RedirectResponse:
         result = active_sheets.sync_all()
         if result.get("synced"):
-            msg = f"Synced {result.get('games', 0)} games and {result.get('shelves', 0)} shelves."
+            msg = (
+                f"Synced {result.get('games', 0)} games, "
+                f"{result.get('shelves', 0)} shelves, and "
+                f"{result.get('plays', 0)} plays."
+            )
         else:
             msg = f"Skipped: {result.get('reason', 'not configured')}"
         return RedirectResponse(
@@ -808,7 +1353,7 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
-    # JSON APIs (for future iOS Shortcuts / Native App)
+    # JSON APIs (for iOS Shortcuts / Native App / Inline UI)
     # ------------------------------------------------------------------
 
     @app.get("/api/games", dependencies=[Depends(require_owner)])
@@ -826,9 +1371,7 @@ def create_app(
 
         bgg_resp = active_bgg.search_games(clean, limit=limit)
         q_lower = clean.lower()
-        local_matches = [
-            g for g in active_repo.list_games() if q_lower in g.name.lower()
-        ]
+        local_matches = [g for g in active_repo.list_games() if q_lower in g.name.lower()]
         untagged_matches = [g for g in local_matches if not g.tag_id]
         tagged_matches = [g for g in local_matches if g.tag_id]
 
@@ -880,10 +1423,198 @@ def create_app(
     def api_list_shelves() -> dict[str, Any]:
         return {"shelves": [s.model_dump() for s in active_repo.list_shelves()]}
 
+    @app.get("/api/players", dependencies=[Depends(require_owner)])
+    def api_list_players(include_inactive: bool = Query(default=False)) -> dict[str, Any]:
+        players = active_repo.list_players(include_inactive=include_inactive)
+        return {"players": [p.model_dump() for p in players]}
+
+    @app.post("/api/players", dependencies=[Depends(require_owner)])
+    def api_create_player(body: PlayerCreateRequest) -> dict[str, Any]:
+        try:
+            player = _sessions().create_player(body.name, is_default=body.is_default)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"player": player.model_dump()}
+
+    @app.patch("/api/players/{player_id}", dependencies=[Depends(require_owner)])
+    def api_update_player(player_id: str, body: PlayerUpdateRequest) -> dict[str, Any]:
+        try:
+            player = _sessions().update_player(
+                player_id,
+                name=body.name,
+                is_default=body.is_default,
+                active=body.active,
+            )
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"player": player.model_dump()}
+
+    @app.get("/api/sessions", dependencies=[Depends(require_owner)])
+    def api_list_sessions(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
+        sessions = active_repo.list_sessions(limit=limit)
+        return {"sessions": [s.model_dump() for s in sessions]}
+
+    @app.get("/api/sessions/active", dependencies=[Depends(require_owner)])
+    def api_active_session() -> dict[str, Any]:
+        active = _active_session()
+        return {"session": active.model_dump() if active else None}
+
+    @app.get("/api/sessions/{session_id}", dependencies=[Depends(require_owner)])
+    def api_get_session(session_id: str) -> dict[str, Any]:
+        session = _require_open_session(session_id)
+        return {"session": session.model_dump()}
+
+    @app.post("/api/sessions", dependencies=[Depends(require_owner)])
+    def api_create_session(body: SessionCreateRequest) -> dict[str, Any]:
+        svc = _sessions()
+        location = body.location if body.location is not None else cfg.default_play_location
+        if body.game_id:
+            game = active_repo.get_game(body.game_id)
+            if game is None:
+                raise HTTPException(status_code=404, detail="Game not found")
+            game = _ensure_game_artwork(game)
+            session = svc.create_session_for_game(
+                cfg.default_user_id,
+                game,
+                player_ids=body.player_ids,
+                location=location,
+                board=body.board,
+                comments=body.comments,
+                mode=body.mode,
+            )
+        else:
+            if not body.game_name or not body.game_name.strip():
+                raise HTTPException(
+                    status_code=400, detail="Either game_id or game_name is required."
+                )
+            image_url, thumbnail_url = _fetch_bgg_artwork(body.bgg_id)
+            try:
+                session = svc.create_adhoc_session(
+                    cfg.default_user_id,
+                    game_name=body.game_name,
+                    bgg_id=body.bgg_id,
+                    highest_wins=body.highest_wins,
+                    no_points=body.no_points,
+                    image_url=image_url,
+                    thumbnail_url=thumbnail_url,
+                    player_ids=body.player_ids,
+                    location=location,
+                    board=body.board,
+                    comments=body.comments,
+                    mode=body.mode,
+                    add_to_library=body.add_to_library,
+                    shelf_id=body.shelf_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"session": session.model_dump()}
+
+    @app.post("/api/table/start", dependencies=[Depends(require_owner)])
+    def api_table_start() -> dict[str, Any]:
+        event, session = _sessions().handle_table_start(cfg.default_user_id)
+        if session is None:
+            return {
+                "event": "no_session",
+                "session": None,
+                "redirect_url": "/plays/new?prompt=start_timer",
+                "message": "No active game staged.",
+            }
+        return {
+            "event": event.lower(),
+            "session": session.model_dump(),
+            "redirect_url": f"/sessions/{session.session_id}?event={event.lower()}",
+            "message": f"{session.game_name}: {event.lower().replace('_', ' ')}.",
+        }
+
+    @app.post("/api/table/end", dependencies=[Depends(require_owner)])
+    def api_table_end() -> dict[str, Any]:
+        event, session = _sessions().handle_table_end(cfg.default_user_id)
+        if session is None:
+            return {
+                "event": "no_session",
+                "session": None,
+                "duration_min": None,
+                "redirect_url": "/plays/new?mode=scorecard&prompt=end_timer",
+                "message": "No active session found.",
+            }
+        return {
+            "event": event.lower(),
+            "session": session.model_dump(),
+            "duration_min": session.duration_min,
+            "redirect_url": f"/sessions/{session.session_id}/scorecard?event={event.lower()}",
+            "message": f"Timer stopped for {session.game_name}.",
+        }
+
+    @app.post("/api/sessions/{session_id}/pause", dependencies=[Depends(require_owner)])
+    def api_pause_session(session_id: str) -> dict[str, Any]:
+        try:
+            session = _sessions().pause_session(session_id)
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"session": session.model_dump()}
+
+    @app.post("/api/sessions/{session_id}/resume", dependencies=[Depends(require_owner)])
+    def api_resume_session(session_id: str) -> dict[str, Any]:
+        try:
+            session = _sessions().resume_session(session_id)
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"session": session.model_dump()}
+
+    @app.post("/api/sessions/{session_id}/cancel", dependencies=[Depends(require_owner)])
+    def api_cancel_session(session_id: str) -> dict[str, Any]:
+        try:
+            session = _sessions().cancel_session(session_id, cfg.default_user_id)
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"session": session.model_dump()}
+
+    @app.post("/api/sessions/{session_id}/complete", dependencies=[Depends(require_owner)])
+    def api_complete_session(session_id: str, body: SessionCompleteRequest) -> dict[str, Any]:
+        svc = _sessions()
+        try:
+            completed = svc.complete_session(
+                session_id,
+                cfg.default_user_id,
+                player_entries=body.players,
+                duration_min=body.duration_min,
+                location=body.location,
+                board=body.board,
+                comments=body.comments,
+            )
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        universal_url, scheme_url = svc.build_bgstats_urls(completed)
+        return {
+            "session": completed.model_dump(),
+            "bgstats_url": universal_url,
+            "bgstats_scheme_url": scheme_url,
+        }
+
+    @app.post("/api/sessions/{session_id}/mark-pushed", dependencies=[Depends(require_owner)])
+    def api_mark_pushed(session_id: str) -> dict[str, Any]:
+        try:
+            updated = _sessions().mark_bgstats_pushed(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "session_id": updated.session_id,
+            "bgstats_pushed_at": updated.bgstats_pushed_at,
+        }
+
     @app.get("/api/state", dependencies=[Depends(require_owner)])
     def api_state() -> dict[str, Any]:
         shelf_mode = _active_shelf_mode()
-        return {"shelf_mode": shelf_mode.model_dump() if shelf_mode else None}
+        active_session = _active_session()
+        return {
+            "shelf_mode": shelf_mode.model_dump() if shelf_mode else None,
+            "active_session": active_session.model_dump() if active_session else None,
+        }
 
     @app.post("/api/tags/provision", dependencies=[Depends(require_owner)])
     def api_provision_tags(body: ProvisionTagsRequest) -> dict[str, Any]:

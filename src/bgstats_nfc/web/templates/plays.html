@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card">
+  <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+    <h1 style="margin: 0;">Play History</h1>
+    <a href="/plays/new" class="btn btn-success btn-sm" style="flex: 0 0 auto;">+ Log Play</a>
+  </div>
+  {% if plays %}
+    {% for p in plays %}
+    <div class="list-item">
+      <div>
+        <a href="/sessions/{{ p.session_id }}/done" class="list-title">{{ p.game_name }}</a>
+        <div class="small muted">
+          {% if p.play_date %}{{ p.play_date[:10] }}{% else %}{{ p.created_at[:10] }}{% endif %}
+          {% if p.duration_min is not none %}&middot; {{ p.duration_min }} min{% endif %}
+          &middot; {{ p.location }}
+        </div>
+        {% if p.players %}
+        <div class="small muted">
+          {% for pl in p.players %}{{ pl.name }}{% if pl.winner %} ★{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      <div class="stack" style="align-items: flex-end; gap: 6px;">
+        {% if p.bgstats_pushed_at %}
+        <span class="pill pill-success">BG Stats</span>
+        {% endif %}
+        <a href="/sessions/{{ p.session_id }}/done" class="btn btn-secondary btn-sm">Open</a>
+      </div>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">No completed plays logged yet. Tap a game sticker or log a play without a tag!</p>
+  {% endif %}
+</section>
+
+{% endblock %}

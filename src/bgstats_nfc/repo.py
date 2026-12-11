@@ -15,6 +15,9 @@ from botocore.exceptions import ClientError
 from bgstats_nfc.models import (
     TAG_ID_LENGTH,
     GameRecord,
+    PlayerRecord,
+    PlaySession,
+    SessionStatus,
     ShelfModeState,
     ShelfRecord,
     TagRecord,
@@ -38,6 +41,19 @@ def _from_ddb(value: Any) -> Any:
         return [_from_ddb(v) for v in value]
     if isinstance(value, dict):
         return {k: _from_ddb(v) for k, v in value.items()}
+    return value
+
+
+def _to_ddb(value: Any) -> Any:
+    """Recursively convert native Python floats into Decimal for DynamoDB writes."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, list):
+        return [_to_ddb(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _to_ddb(v) for k, v in value.items()}
     return value
 
 
@@ -359,3 +375,164 @@ class NfcRepository:
             }
         )
         return new_version
+
+    # ------------------------------------------------------------------
+    # Game Play Stats
+    # ------------------------------------------------------------------
+
+    def increment_game_play_stats(self, game_id: str, played_at: str) -> GameRecord | None:
+        """Increment play_count and update last_played_at if the game exists."""
+        try:
+            resp = self.table.update_item(
+                Key={"PK": f"GAME#{game_id}", "SK": "META"},
+                UpdateExpression=(
+                    "ADD play_count :one SET last_played_at = :played_at, updated_at = :u"
+                ),
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeValues={
+                    ":one": 1,
+                    ":played_at": played_at,
+                    ":u": utc_now_iso(),
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return GameRecord.model_validate(_strip_keys(resp["Attributes"]))
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ConditionalCheckFailedException":
+                return None
+            raise
+
+    # ------------------------------------------------------------------
+    # Players
+    # ------------------------------------------------------------------
+
+    def get_player(self, player_id: str) -> PlayerRecord | None:
+        resp = self.table.get_item(Key={"PK": f"PLAYER#{player_id}", "SK": "META"})
+        item = resp.get("Item")
+        if not item:
+            return None
+        return PlayerRecord.model_validate(_strip_keys(item))
+
+    def put_player(self, player: PlayerRecord) -> PlayerRecord:
+        now = utc_now_iso()
+        stored = player.model_copy(
+            update={
+                "created_at": player.created_at or now,
+                "updated_at": now,
+            }
+        )
+        item = _to_ddb(stored.model_dump())
+        item["PK"] = f"PLAYER#{stored.player_id}"
+        item["SK"] = "META"
+        item["GSI1PK"] = "ENTITY#PLAYER"
+        item["GSI1SK"] = f"{stored.name.lower()}#{stored.player_id}"
+        self.table.put_item(Item=item)
+        return stored
+
+    def list_players(self, include_inactive: bool = False) -> list[PlayerRecord]:
+        raw_items = self._query_gsi1("ENTITY#PLAYER")
+        players = [PlayerRecord.model_validate(it) for it in raw_items]
+        if not include_inactive:
+            players = [p for p in players if p.active]
+        players.sort(key=lambda p: p.name.lower())
+        players.sort(key=lambda p: p.last_played_at or "", reverse=True)
+        players.sort(key=lambda p: p.play_count, reverse=True)
+        players.sort(key=lambda p: p.is_default, reverse=True)
+        return players
+
+    def increment_player_play_stats(self, player_id: str, played_at: str) -> PlayerRecord | None:
+        """Increment play_count and update last_played_at if the player exists."""
+        try:
+            resp = self.table.update_item(
+                Key={"PK": f"PLAYER#{player_id}", "SK": "META"},
+                UpdateExpression=(
+                    "ADD play_count :one SET last_played_at = :played_at, updated_at = :u"
+                ),
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeValues={
+                    ":one": 1,
+                    ":played_at": played_at,
+                    ":u": utc_now_iso(),
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return PlayerRecord.model_validate(_strip_keys(resp["Attributes"]))
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ConditionalCheckFailedException":
+                return None
+            raise
+
+    # ------------------------------------------------------------------
+    # Play Sessions & Active Session Pointer
+    # ------------------------------------------------------------------
+
+    def get_session(self, session_id: str) -> PlaySession | None:
+        resp = self.table.get_item(Key={"PK": f"SESSION#{session_id}", "SK": "META"})
+        item = resp.get("Item")
+        if not item:
+            return None
+        return PlaySession.model_validate(_strip_keys(item))
+
+    def put_session(self, session: PlaySession) -> PlaySession:
+        now = utc_now_iso()
+        stored = session.model_copy(
+            update={
+                "created_at": session.created_at or now,
+                "updated_at": now,
+            }
+        )
+        item = _to_ddb(stored.model_dump())
+        item["PK"] = f"SESSION#{stored.session_id}"
+        item["SK"] = "META"
+        item["GSI1PK"] = "ENTITY#SESSION"
+        item["GSI1SK"] = f"{stored.created_at}#{stored.session_id}"
+        self.table.put_item(Item=item)
+        return stored
+
+    def list_sessions(
+        self,
+        status: SessionStatus | None = None,
+        limit: int | None = None,
+    ) -> list[PlaySession]:
+        raw_items = self._query_gsi1("ENTITY#SESSION")
+        sessions = [PlaySession.model_validate(it) for it in raw_items]
+        if status is not None:
+            sessions = [s for s in sessions if s.status == status]
+        sessions.sort(key=lambda s: (s.created_at, s.session_id), reverse=True)
+        if limit is not None and limit >= 0:
+            sessions = sessions[:limit]
+        return sessions
+
+    def get_active_session_id(self, user_id: str) -> str | None:
+        resp = self.table.get_item(Key={"PK": f"STATE#{user_id}", "SK": "ACTIVE_SESSION"})
+        item = resp.get("Item")
+        if not item:
+            return None
+        sid = item.get("session_id")
+        return str(sid) if sid else None
+
+    def set_active_session_id(self, user_id: str, session_id: str) -> None:
+        self.table.put_item(
+            Item={
+                "PK": f"STATE#{user_id}",
+                "SK": "ACTIVE_SESSION",
+                "user_id": user_id,
+                "session_id": session_id,
+                "updated_at": utc_now_iso(),
+            }
+        )
+
+    def clear_active_session_id(self, user_id: str) -> None:
+        self.table.delete_item(Key={"PK": f"STATE#{user_id}", "SK": "ACTIVE_SESSION"})
+
+    def get_active_session(self, user_id: str) -> PlaySession | None:
+        session_id = self.get_active_session_id(user_id)
+        if not session_id:
+            return None
+        session = self.get_session(session_id)
+        if session is None or session.status in {"COMPLETED", "CANCELLED"}:
+            self.clear_active_session_id(user_id)
+            return None
+        return session

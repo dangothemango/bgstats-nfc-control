@@ -1348,3 +1348,254 @@ body.has-cover-bg .top-nav {
 [data-theme="classic"] body.has-cover-bg .card-highlight-success {
   background: linear-gradient(180deg, rgba(36, 193, 126, 0.18), rgba(24, 28, 38, 0.84) 70%);
 }
+
+/* ------------------------------------------------------------------
+ * Phase 2: Active Session Banner, Player Chips, Timer & Scorecard
+ * ------------------------------------------------------------------ */
+
+@media (max-width: 440px) {
+  .top-nav {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .nav-links {
+    gap: 6px;
+  }
+
+  .nav-link {
+    padding: 6px 9px;
+    font-size: 0.74rem;
+  }
+}
+
+.session-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, rgba(0, 240, 255, 0.16), rgba(57, 255, 136, 0.12));
+  border: 1px solid rgba(0, 240, 255, 0.6);
+  box-shadow: 0 0 16px rgba(0, 240, 255, 0.16);
+}
+
+.session-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-banner-title {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+  font-size: 0.88rem;
+}
+
+.session-banner-sub {
+  font-size: 0.85rem;
+  color: var(--text);
+}
+
+.chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.player-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 14px;
+  margin-bottom: 0;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.player-chip input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.player-chip:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(0, 240, 255, 0.16);
+  box-shadow: 0 0 12px rgba(0, 240, 255, 0.24);
+}
+
+.inline-add-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.inline-add-row input[type="text"] {
+  flex: 1 1 auto;
+}
+
+.inline-add-row button {
+  flex: 0 0 auto;
+}
+
+.timer-display {
+  text-align: center;
+  font-size: 2.35rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+  padding: 16px 12px;
+  margin: 12px 0;
+  border-radius: var(--radius);
+  border: 1px solid rgba(0, 240, 255, 0.45);
+  background: rgba(6, 9, 20, 0.88);
+  color: var(--accent);
+  text-shadow: 0 0 16px rgba(0, 240, 255, 0.45);
+}
+
+.scorecard-row {
+  padding: 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+}
+
+.scorecard-row.is-leader {
+  border-color: var(--success);
+  box-shadow: 0 0 14px rgba(57, 255, 136, 0.2);
+}
+
+.winner-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 4px 8px;
+  margin-bottom: 0;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: rgba(6, 9, 20, 0.55);
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.winner-toggle input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--success);
+}
+
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--radius);
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: 0.85rem;
+  background: rgba(0, 240, 255, 0.14);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+
+/* 8-Bit theme overrides for Phase 2 components */
+[data-theme="8bit"] .session-banner {
+  border: 3px solid #5eead4;
+  background: #142b38;
+  box-shadow: 4px 4px 0 #000000;
+}
+
+[data-theme="8bit"] .session-banner-title {
+  color: #5eead4;
+  text-shadow: 2px 2px 0 #000000;
+}
+
+[data-theme="8bit"] .player-chip,
+[data-theme="8bit"] .scorecard-row,
+[data-theme="8bit"] .winner-toggle,
+[data-theme="8bit"] .rank-badge,
+[data-theme="8bit"] .timer-display {
+  border-radius: 0;
+  border: 2px solid #f4f1de;
+  box-shadow: 3px 3px 0 #000000;
+}
+
+[data-theme="8bit"] .player-chip:has(input:checked) {
+  border-color: #ffd84d;
+  background: #3b3010;
+  box-shadow: 3px 3px 0 #000000;
+}
+
+[data-theme="8bit"] .scorecard-row.is-leader {
+  border-color: #38d969;
+}
+
+[data-theme="8bit"] .timer-display {
+  background: #100c20;
+  color: #ffd84d;
+  text-shadow: 2px 2px 0 #000000;
+}
+
+/* Classic theme overrides for Phase 2 components */
+[data-theme="classic"] .session-banner {
+  background: rgba(79, 140, 255, 0.14);
+  border-color: rgba(79, 140, 255, 0.45);
+  box-shadow: none;
+}
+
+[data-theme="classic"] .session-banner-title {
+  letter-spacing: normal;
+  text-transform: none;
+  color: #93c5fd;
+}
+
+[data-theme="classic"] .player-chip:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.2);
+  box-shadow: none;
+}
+
+[data-theme="classic"] .timer-display {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text);
+  text-shadow: none;
+}
+
+[data-theme="classic"] .winner-toggle {
+  letter-spacing: normal;
+  text-transform: none;
+  background: var(--surface);
+}
+
+[data-theme="classic"] .scorecard-row.is-leader {
+  border-color: var(--success);
+  box-shadow: none;
+}

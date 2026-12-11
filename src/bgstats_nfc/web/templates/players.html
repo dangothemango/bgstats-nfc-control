@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block content %}
+
+{% if status_message %}
+<section class="card card-highlight-success">
+  <strong>Players:</strong> {{ status_message }}
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+    <h1 style="margin: 0;">Players</h1>
+    <a href="/plays/new" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">Log Play</a>
+  </div>
+  <form method="post" action="/players" class="stack">
+    <div>
+      <label for="new-player-name">Add Frequent Player</label>
+      <input id="new-player-name" name="name" type="text" placeholder="e.g. Dan" autocomplete="off" required>
+    </div>
+    <label class="checkbox-row">
+      <input type="checkbox" name="is_default" value="true">
+      <span>Auto-select by default when starting plays</span>
+    </label>
+    <button type="submit" class="btn btn-primary btn-block">+ Add Player</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Active Players ({{ players | length }})</h2>
+  {% if players %}
+    {% for p in players %}
+    <div class="list-item" style="flex-direction: column; align-items: stretch;">
+      <div class="row" style="justify-content: space-between;">
+        <div>
+          <div class="list-title">
+            {{ p.name }}
+            {% if p.is_default %}<span class="pill pill-success" style="margin-left: 6px;">Default</span>{% endif %}
+          </div>
+          <div class="small muted">
+            Plays: {{ p.play_count }}
+            {% if p.last_played_at %}&middot; Last played {{ p.last_played_at[:10] }}{% endif %}
+          </div>
+        </div>
+        <div class="row" style="flex: 0 0 auto;">
+          <form method="post" action="/players/{{ p.player_id }}/toggle-default">
+            <button type="submit" class="btn btn-secondary btn-sm">
+              {% if p.is_default %}Unstar{% else %}Set Default{% endif %}
+            </button>
+          </form>
+          <form method="post" action="/players/{{ p.player_id }}/archive">
+            <input type="hidden" name="active" value="false">
+            <button type="submit" class="btn btn-danger btn-sm">Archive</button>
+          </form>
+        </div>
+      </div>
+      <details style="margin-top: 4px;">
+        <summary>Rename / Edit</summary>
+        <form method="post" action="/players/{{ p.player_id }}/edit" class="stack" style="margin-top: 8px;">
+          <div>
+            <label for="edit-player-{{ p.player_id }}">Name</label>
+            <input id="edit-player-{{ p.player_id }}" name="name" type="text" value="{{ p.name }}" required>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" name="is_default" value="true" {% if p.is_default %}checked{% endif %}>
+            <span>Default player</span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-sm">Save Player</button>
+        </form>
+      </details>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">No active players yet. Add your regular group above for 1-tap play selection.</p>
+  {% endif %}
+</section>
+
+{% if archived_players %}
+<section class="card">
+  {% if show_archived %}
+  <h2>Archived Players ({{ archived_players | length }})</h2>
+  {% for p in archived_players %}
+  <div class="list-item">
+    <div>
+      <div class="list-title">{{ p.name }}</div>
+      <div class="small muted">Plays: {{ p.play_count }}</div>
+    </div>
+    <form method="post" action="/players/{{ p.player_id }}/archive">
+      <input type="hidden" name="active" value="true">
+      <button type="submit" class="btn btn-secondary btn-sm">Restore</button>
+    </form>
+  </div>
+  {% endfor %}
+  <p class="small" style="margin-top: 10px;"><a href="/players">Hide archived players</a></p>
+  {% else %}
+  <a href="/players?show_archived=1" class="small muted">Show {{ archived_players | length }} archived player{% if archived_players | length != 1 %}s{% endif %}</a>
+  {% endif %}
+</section>
+{% endif %}
+
+{% endblock %}

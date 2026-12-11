@@ -60,8 +60,26 @@ def _extract_record_pk(record: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_session_statuses(record: dict[str, Any]) -> set[str]:
+    ddb = record.get("dynamodb", {})
+    statuses: set[str] = set()
+    for container_key in ("NewImage", "OldImage"):
+        container = ddb.get(container_key)
+        if isinstance(container, dict):
+            status_attr = container.get("status")
+            if isinstance(status_attr, dict) and isinstance(status_attr.get("S"), str):
+                statuses.add(status_attr["S"])
+    return statuses
+
+
+def _format_score(score: int | float) -> str:
+    if isinstance(score, float) and score.is_integer():
+        return str(int(score))
+    return str(score)
+
+
 class SheetsSyncService:
-    """Mirrors DynamoDB catalog entities into a read-only Google Sheet."""
+    """Mirrors DynamoDB catalog entities and completed plays into a read-only Google Sheet."""
 
     def __init__(
         self,
@@ -77,10 +95,14 @@ class SheetsSyncService:
 
     @staticmethod
     def should_sync_stream_records(records: list[dict[str, Any]]) -> bool:
-        """Return True iff at least one DynamoDB Stream record affects catalog data."""
+        """Return True iff at least one stream record affects catalog data or completed plays."""
         for record in records:
             pk = _extract_record_pk(record)
-            if pk and pk.startswith(_SYNC_PK_PREFIXES):
+            if not pk:
+                continue
+            if pk.startswith(_SYNC_PK_PREFIXES):
+                return True
+            if pk.startswith("SESSION#") and "COMPLETED" in _extract_session_statuses(record):
                 return True
         return False
 
@@ -101,7 +123,7 @@ class SheetsSyncService:
             return spreadsheet.add_worksheet(title=title, rows=200, cols=cols)
 
     def sync_all(self) -> dict[str, Any]:
-        """Write full Games and Shelves tabs (and ensure Plays header tab exists)."""
+        """Write full Games, Shelves, and Plays tabs."""
         if not self.sheet_id or (self._gspread_client is None and not self.service_account_json):
             logger.warning("Google Sheets sync skipped: sheet_id or credentials not configured.")
             return {"synced": False, "reason": "sheets_not_configured"}
@@ -114,6 +136,7 @@ class SheetsSyncService:
         spreadsheet = client.open_by_key(self.sheet_id)
         games = self.repo.list_games()
         shelves = self.repo.list_shelves()
+        completed_plays = self.repo.list_sessions(status="COMPLETED")
 
         shelf_counts: dict[str, int] = {}
         for game in games:
@@ -157,6 +180,25 @@ class SheetsSyncService:
                 ]
             )
 
+        play_rows: list[list[Any]] = [PLAYS_HEADERS]
+        for p in completed_plays:
+            play_rows.append(
+                [
+                    p.play_date or p.completed_at or p.created_at,
+                    p.game_name,
+                    ", ".join(pl.name for pl in p.players),
+                    p.duration_min if p.duration_min is not None else "",
+                    ", ".join(pl.name for pl in p.players if pl.winner),
+                    ", ".join(
+                        f"{pl.name}: {_format_score(pl.score)}"
+                        for pl in p.players
+                        if pl.score is not None
+                    ),
+                    p.location,
+                    "Yes" if p.bgstats_pushed_at else "No",
+                ]
+            )
+
         games_ws = self._get_or_create_worksheet(spreadsheet, "Games", len(GAMES_HEADERS))
         games_ws.clear()
         games_ws.update(game_rows, value_input_option="RAW")
@@ -165,10 +207,13 @@ class SheetsSyncService:
         shelves_ws.clear()
         shelves_ws.update(shelf_rows, value_input_option="RAW")
 
-        try:
-            spreadsheet.worksheet("Plays")
-        except gspread.WorksheetNotFound:
-            plays_ws = spreadsheet.add_worksheet(title="Plays", rows=200, cols=len(PLAYS_HEADERS))
-            plays_ws.update([PLAYS_HEADERS], value_input_option="RAW")
+        plays_ws = self._get_or_create_worksheet(spreadsheet, "Plays", len(PLAYS_HEADERS))
+        plays_ws.clear()
+        plays_ws.update(play_rows, value_input_option="RAW")
 
-        return {"synced": True, "games": len(games), "shelves": len(shelves)}
+        return {
+            "synced": True,
+            "games": len(games),
+            "shelves": len(shelves),
+            "plays": len(completed_plays),
+        }

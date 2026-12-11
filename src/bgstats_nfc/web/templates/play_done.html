@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="card card-highlight-success">
+  <div class="pill-row">
+    <span class="pill pill-success">Play Saved</span>
+    {% if session.duration_min is not none %}
+    <span class="pill">{{ session.duration_min }} min</span>
+    {% endif %}
+    <span class="pill">{{ session.location }}</span>
+    {% if session.bgstats_pushed_at %}
+    <span class="pill pill-success" data-bgstats-status-pill>Sent to BG Stats</span>
+    {% else %}
+    <span class="pill" data-bgstats-status-pill>Ready for BG Stats</span>
+    {% endif %}
+  </div>
+
+  <h1>{{ session.game_name }}</h1>
+  <p class="small muted">
+    {% if session.play_date %}Logged {{ session.play_date }} UTC{% endif %}
+    {% if session.board %}&middot; Board: {{ session.board }}{% endif %}
+  </p>
+  {% if session.comments %}
+  <p class="small">{{ session.comments }}</p>
+  {% endif %}
+
+  <div class="stack" style="margin-top: 16px;">
+    <a
+      href="{{ bgstats_universal_url }}"
+      class="btn btn-success btn-block"
+      data-mark-pushed-url="/api/sessions/{{ session.session_id }}/mark-pushed"
+    >Send Play to BG Stats</a>
+    <a
+      href="{{ bgstats_scheme_url }}"
+      class="btn btn-secondary btn-block btn-sm"
+      data-mark-pushed-url="/api/sessions/{{ session.session_id }}/mark-pushed"
+    >Direct App Link (bgstats://)</a>
+    {% if bgg_url %}
+    <a href="{{ bgg_url }}" target="_blank" rel="noopener" class="btn btn-secondary btn-block btn-sm">
+      Open on BoardGameGeek
+    </a>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <h2>Results</h2>
+  {% if session.players %}
+    {% for p in session.players %}
+    <div class="list-item">
+      <div class="row" style="gap: 10px; align-items: center;">
+        {% if p.rank is not none %}
+        <span class="rank-badge">#{{ p.rank }}</span>
+        {% endif %}
+        <div>
+          <div class="list-title">
+            {{ p.name }}
+            {% if p.winner %}<span class="pill pill-success" style="margin-left: 6px;">Winner</span>{% endif %}
+            {% if p.start_player %}<span class="pill" style="margin-left: 4px;">Start</span>{% endif %}
+          </div>
+          {% if p.role or p.team %}
+          <div class="small muted">
+            {% if p.role %}{{ p.role }}{% endif %}
+            {% if p.role and p.team %}&middot;{% endif %}
+            {% if p.team %}Team {{ p.team }}{% endif %}
+          </div>
+          {% endif %}
+        </div>
+      </div>
+      {% if p.score is not none %}
+      <div class="mono" style="font-size: 1.15rem; font-weight: 700;">
+        {% if p.score is float and p.score.is_integer() %}{{ p.score | int }}{% else %}{{ p.score }}{% endif %}
+      </div>
+      {% endif %}
+    </div>
+    {% endfor %}
+  {% else %}
+    <p class="small muted">Solo / untracked player entry.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="row">
+    <a href="/plays/new" class="btn btn-primary">Log Another Play</a>
+    <a href="/plays" class="btn btn-secondary">Play History</a>
+    <a href="/" class="btn btn-secondary">Home</a>
+  </div>
+</section>
+
+{% endblock %}

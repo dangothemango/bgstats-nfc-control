@@ -19,6 +19,7 @@
       <a href="/" class="brand">BG Stats NFC</a>
       <nav class="nav-links">
         <a href="/" class="nav-link">Home</a>
+        <a href="/plays/new" class="nav-link">Play</a>
         <a href="/admin/provision" class="nav-link">Tags</a>
         <a href="/settings" class="nav-link">Settings</a>
       </nav>
@@ -37,6 +38,37 @@
         <input type="hidden" name="next" value="/">
         <button type="submit" class="btn btn-secondary btn-sm">Done</button>
       </form>
+    </div>
+    {% endif %}
+
+    {% if active_session and not hide_session_banner %}
+    <div class="session-banner">
+      <div class="session-banner-info">
+        <span class="session-banner-title">
+          {% if active_session.status == "STAGED" %}Staged Play:{% elif active_session.status == "RUNNING" %}Playing Now:{% elif active_session.status == "PAUSED" %}Paused:{% else %}Scoring:{% endif %}
+          {{ active_session.game_name }}
+        </span>
+        <span class="session-banner-sub">
+          {{ active_session.players | length }} player{% if active_session.players | length != 1 %}s{% endif %}
+          {% if active_session.started_at %}
+          &middot;
+          <strong
+            class="mono"
+            data-session-timer
+            data-status="{{ active_session.status }}"
+            data-started-at="{{ active_session.started_at }}"
+            data-paused-seconds="{{ active_session.paused_seconds }}"
+            data-paused-at="{{ active_session.paused_at or '' }}"
+            data-ended-at="{{ active_session.ended_at or '' }}"
+          >00:00:00</strong>
+          {% endif %}
+        </span>
+      </div>
+      {% if active_session.status == "SCORING" %}
+      <a href="/sessions/{{ active_session.session_id }}/scorecard" class="btn btn-primary btn-sm">Finish Scorecard</a>
+      {% else %}
+      <a href="/sessions/{{ active_session.session_id }}" class="btn btn-secondary btn-sm">Open Timer</a>
+      {% endif %}
     </div>
     {% endif %}
 

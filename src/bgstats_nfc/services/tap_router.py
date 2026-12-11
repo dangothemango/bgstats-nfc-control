@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from bgstats_nfc.models import ShelfModeState, normalize_tag_id, utc_now_iso
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.session_service import SessionService
 
 TapActionKind = Literal[
     "REGISTER",
@@ -18,6 +19,11 @@ TapActionKind = Literal[
     "GAME_SHELVED",
     "OPEN_GAME",
     "ACTION",
+    "TIMER_STARTED",
+    "TIMER_RESUMED",
+    "TIMER_ALREADY_RUNNING",
+    "TIMER_STOPPED",
+    "TABLE_NO_SESSION",
 ]
 
 
@@ -42,10 +48,12 @@ class TapRouter:
         repo: NfcRepository,
         shelf_timeout_seconds: int = 300,
         clock: Callable[[], int] | None = None,
+        session_service: SessionService | None = None,
     ) -> None:
         self.repo = repo
         self.shelf_timeout_seconds = shelf_timeout_seconds
         self.clock = clock or (lambda: int(time.time()))
+        self.session_service = session_service or SessionService(repo, clock=self.clock)
 
     def handle_tap(self, raw_tag_id: str, user_id: str) -> TapResult:
         """Process an NFC tag tap and return a PRG redirect result."""
@@ -77,20 +85,82 @@ class TapRouter:
             return self._handle_game_tap(tag_id, tag.entity_id, user_id, now)
 
         if tag.tag_type == "ACTION":
-            action_type = tag.action_type or "UNKNOWN"
-            return TapResult(
-                kind="ACTION",
-                tag_id=tag_id,
-                redirect_url=f"/view/action/{action_type}",
-                message=f"Action tag triggered: {action_type}.",
-                metadata={"action_type": action_type},
-            )
+            return self._handle_action_tap(tag_id, tag.action_type, user_id)
 
         return TapResult(
             kind="REGISTER",
             tag_id=tag_id,
             redirect_url=f"/register/{tag_id}",
             message="Tag needs registration.",
+        )
+
+    def _handle_action_tap(
+        self,
+        tag_id: str,
+        action_type: str | None,
+        user_id: str,
+    ) -> TapResult:
+        if action_type == "START_TIMER":
+            event, session = self.session_service.handle_table_start(user_id)
+            if event == "NO_SESSION" or session is None:
+                return TapResult(
+                    kind="TABLE_NO_SESSION",
+                    tag_id=tag_id,
+                    redirect_url="/plays/new?prompt=start_timer",
+                    message="No active game staged — pick or enter a game to start playing.",
+                    metadata={"action_type": "START_TIMER", "event": "no_session"},
+                )
+            kind_map: dict[str, TapActionKind] = {
+                "STARTED": "TIMER_STARTED",
+                "RESUMED": "TIMER_RESUMED",
+                "ALREADY_RUNNING": "TIMER_ALREADY_RUNNING",
+            }
+            event_param = event.lower()
+            return TapResult(
+                kind=kind_map.get(event, "TIMER_STARTED"),
+                tag_id=tag_id,
+                redirect_url=f"/sessions/{session.session_id}?event={event_param}",
+                message=f"{session.game_name}: {event_param.replace('_', ' ')}.",
+                metadata={
+                    "action_type": "START_TIMER",
+                    "session_id": session.session_id,
+                    "game_name": session.game_name,
+                    "event": event_param,
+                },
+            )
+
+        if action_type == "END_TIMER":
+            event, session = self.session_service.handle_table_end(user_id)
+            if event == "NO_SESSION" or session is None:
+                return TapResult(
+                    kind="TABLE_NO_SESSION",
+                    tag_id=tag_id,
+                    redirect_url="/plays/new?mode=scorecard&prompt=end_timer",
+                    message="No active session found — enter a play directly.",
+                    metadata={"action_type": "END_TIMER", "event": "no_session"},
+                )
+            event_param = event.lower()
+            return TapResult(
+                kind="TIMER_STOPPED",
+                tag_id=tag_id,
+                redirect_url=f"/sessions/{session.session_id}/scorecard?event={event_param}",
+                message=f"Timer stopped for {session.game_name} — ready to enter scores.",
+                metadata={
+                    "action_type": "END_TIMER",
+                    "session_id": session.session_id,
+                    "game_name": session.game_name,
+                    "duration_min": session.duration_min,
+                    "event": event_param,
+                },
+            )
+
+        fallback_action = action_type or "UNKNOWN"
+        return TapResult(
+            kind="ACTION",
+            tag_id=tag_id,
+            redirect_url=f"/view/action/{fallback_action}",
+            message=f"Action tag triggered: {fallback_action}.",
+            metadata={"action_type": fallback_action},
         )
 
     def _handle_shelf_tap(

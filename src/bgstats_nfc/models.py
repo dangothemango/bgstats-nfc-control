@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 TagStatus = Literal["UNREGISTERED", "REGISTERED"]
 TagType = Literal["GAME", "SHELF", "ACTION"]
 ActionType = Literal["START_TIMER", "END_TIMER"]
+SessionStatus = Literal["STAGED", "RUNNING", "PAUSED", "SCORING", "COMPLETED", "CANCELLED"]
 
 TAG_ID_LENGTH = 8
 _TAG_ID_PATTERN = re.compile(rf"^[a-z0-9]{{{TAG_ID_LENGTH}}}$")
@@ -25,9 +26,7 @@ def normalize_tag_id(raw: str) -> str:
     """Normalize and validate an NFC tag identifier."""
     normalized = raw.strip().lower()
     if not _TAG_ID_PATTERN.match(normalized):
-        raise ValueError(
-            "Invalid tag ID: must be exactly 8 lowercase alphanumeric characters."
-        )
+        raise ValueError("Invalid tag ID: must be exactly 8 lowercase alphanumeric characters.")
     return normalized
 
 
@@ -93,3 +92,69 @@ class ShelfModeState(BaseModel):
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     expires_at: int
+
+
+class PlayerRecord(BaseModel):
+    """Represents a frequent player available for quick selection on plays."""
+
+    player_id: str
+    name: str
+    source_player_id: str
+    is_default: bool = False
+    active: bool = True
+    play_count: int = 0
+    last_played_at: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SessionPlayer(BaseModel):
+    """Represents one player participating in a PlaySession."""
+
+    player_id: str | None = None
+    name: str
+    source_player_id: str
+    start_player: bool = False
+    winner: bool = False
+    score: int | float | None = None
+    rank: int | None = None
+    role: str = ""
+    team: str | None = None
+
+
+class PlaySession(BaseModel):
+    """Represents a staged, running, paused, scoring, or completed game play session."""
+
+    session_id: str
+    user_id: str = "owner"
+    game_id: str | None = None
+    game_name: str
+    bgg_id: int | None = None
+    source_game_id: str
+    image_url: str | None = None
+    thumbnail_url: str | None = None
+    highest_wins: bool = True
+    no_points: bool = False
+    location: str = "Home"
+    board: str = ""
+    comments: str = ""
+    players: list[SessionPlayer] = Field(default_factory=list)
+    status: SessionStatus = "STAGED"
+    started_at: int | None = None
+    paused_at: int | None = None
+    paused_seconds: int = 0
+    ended_at: int | None = None
+    duration_min: int | None = None
+    play_date: str | None = None
+    completed_at: str | None = None
+    bgstats_pushed_at: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ActiveSessionPointer(BaseModel):
+    """Pointer mapping a user to their current active PlaySession."""
+
+    user_id: str
+    session_id: str
+    updated_at: str = Field(default_factory=utc_now_iso)
