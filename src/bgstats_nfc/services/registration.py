@@ -14,6 +14,8 @@ from bgstats_nfc.models import (
 )
 from bgstats_nfc.repo import NfcRepository
 
+_UNSET = object()
+
 
 class RegistrationService:
     """Binds NFC stickers to catalog entities or action triggers."""
@@ -59,11 +61,12 @@ class RegistrationService:
         raw_tag_id: str,
         *,
         name: str = "",
-        bgg_id: int | None = None,
-        shelf_id: str | None = None,
+        bgg_id: int | None | object = _UNSET,
+        shelf_id: str | None | object = _UNSET,
         existing_game_id: str | None = None,
         highest_wins: bool = True,
         no_points: bool = False,
+        update_scoring_flags: bool = False,
     ) -> GameRecord:
         """Bind a tag to a new or existing GameRecord."""
         tag_id = normalize_tag_id(raw_tag_id)
@@ -75,25 +78,43 @@ class RegistrationService:
             if game is None:
                 raise ValueError(f"Game not found: {existing_game_id}")
             updates: dict[str, object] = {"tag_id": tag_id}
-            if game.shelf_id is None and shelf_id:
-                shelf = self.repo.get_shelf(shelf_id)
-                if shelf is not None:
-                    updates["shelf_id"] = shelf.shelf_id
-                    updates["shelf_name"] = shelf.name
-                    updates["room"] = shelf.room
+            clean_name = name.strip()
+            if clean_name:
+                updates["name"] = clean_name
+            if bgg_id is not _UNSET:
+                updates["bgg_id"] = bgg_id
+                if bgg_id != game.bgg_id:
+                    updates["image_url"] = None
+                    updates["thumbnail_url"] = None
+            if shelf_id is not _UNSET:
+                if isinstance(shelf_id, str) and shelf_id:
+                    shelf = self.repo.get_shelf(shelf_id)
+                    if shelf is not None:
+                        updates["shelf_id"] = shelf.shelf_id
+                        updates["shelf_name"] = shelf.name
+                        updates["room"] = shelf.room
+                else:
+                    updates["shelf_id"] = None
+                    updates["shelf_name"] = None
+                    updates["room"] = None
+            if update_scoring_flags:
+                updates["highest_wins"] = highest_wins
+                updates["no_points"] = no_points
             game = self.repo.put_game(game.model_copy(update=updates))
         else:
             clean_name = name.strip()
             if not clean_name:
                 raise ValueError("Game name is required.")
-            shelf = self.repo.get_shelf(shelf_id) if shelf_id else None
+            resolved_bgg_id = None if bgg_id is _UNSET else bgg_id
+            resolved_shelf_id = shelf_id if isinstance(shelf_id, str) and shelf_id else None
+            shelf = self.repo.get_shelf(resolved_shelf_id) if resolved_shelf_id else None
             game_id = uuid.uuid4().hex[:12]
             game = self.repo.put_game(
                 GameRecord(
                     game_id=game_id,
                     name=clean_name,
                     tag_id=tag_id,
-                    bgg_id=bgg_id,
+                    bgg_id=resolved_bgg_id if isinstance(resolved_bgg_id, int) else None,
                     shelf_id=shelf.shelf_id if shelf else None,
                     shelf_name=shelf.name if shelf else None,
                     room=shelf.room if shelf else None,

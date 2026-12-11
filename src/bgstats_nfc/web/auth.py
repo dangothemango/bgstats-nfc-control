@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 from fastapi import Request
@@ -23,20 +24,30 @@ def _sign_payload(payload: str, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _cookie_signing_key(secret: str, session_version: str = "") -> str:
+    return f"{secret}:{session_version}" if session_version else secret
+
+
 def create_auth_cookie(
     secret: str,
     ttl_seconds: int = DEFAULT_COOKIE_TTL_SECONDS,
     now: int | None = None,
+    session_version: str = "",
 ) -> str:
     """Create a signed cookie string (`owner.<exp>.<sig>`)."""
     issued_now = int(time.time()) if now is None else now
     exp = issued_now + ttl_seconds
     payload = f"owner.{exp}"
-    sig = _sign_payload(payload, secret)
+    sig = _sign_payload(payload, _cookie_signing_key(secret, session_version))
     return f"{payload}.{sig}"
 
 
-def verify_auth_cookie(cookie_val: str, secret: str, now: int | None = None) -> bool:
+def verify_auth_cookie(
+    cookie_val: str,
+    secret: str,
+    now: int | None = None,
+    session_version: str = "",
+) -> bool:
     """Verify cookie signature and expiration in constant time."""
     if not cookie_val or not secret:
         return False
@@ -53,7 +64,10 @@ def verify_auth_cookie(cookie_val: str, secret: str, now: int | None = None) -> 
     current = int(time.time()) if now is None else now
     if exp <= current:
         return False
-    expected_sig = _sign_payload(f"{subject}.{exp_str}", secret)
+    expected_sig = _sign_payload(
+        f"{subject}.{exp_str}",
+        _cookie_signing_key(secret, session_version),
+    )
     return hmac.compare_digest(sig, expected_sig)
 
 
@@ -80,6 +94,7 @@ def verify_owner_request(
     request: Request,
     settings: Settings,
     resolver: SecretResolver | None = None,
+    session_version_provider: Callable[[], str] | None = None,
 ) -> bool:
     """Return True if the request is authorized for the single owner."""
     if settings.auth_disabled:
@@ -90,8 +105,10 @@ def verify_owner_request(
         return False
 
     cookie_val = request.cookies.get(COOKIE_NAME)
-    if cookie_val and verify_auth_cookie(cookie_val, secret):
-        return True
+    if cookie_val:
+        version = session_version_provider() if session_version_provider is not None else ""
+        if verify_auth_cookie(cookie_val, secret, session_version=version):
+            return True
 
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):

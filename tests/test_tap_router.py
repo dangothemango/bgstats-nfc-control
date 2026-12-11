@@ -28,9 +28,12 @@ def test_unregistered_preprovisioned_and_arbitrary_tags(repo: NfcRepository) -> 
     assert res_prov.kind == "REGISTER"
     assert res_prov.redirect_url == "/register/prov0001"
 
-    res_manual = router.handle_tap("ManualTag", "owner")
+    res_manual = router.handle_tap("Manual01", "owner")
     assert res_manual.kind == "REGISTER"
-    assert res_manual.redirect_url == "/register/manualtag"
+    assert res_manual.redirect_url == "/register/manual01"
+    auto_tag = repo.get_tag("manual01")
+    assert auto_tag is not None
+    assert auto_tag.status == "UNREGISTERED"
 
 
 def test_shelf_mode_lifecycle_sliding_timeout_switch_and_toggle(repo: NfcRepository) -> None:

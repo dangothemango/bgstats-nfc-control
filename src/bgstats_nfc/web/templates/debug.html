@@ -26,24 +26,39 @@
     method="post"
     action="/debug/clear-unregistered-tags"
     class="stack"
-    data-confirm="Delete all selected unregistered tags? Registered tags will not be affected."
+    data-confirm="Delete all unregistered tags? Registered tags will not be affected."
   >
-    {% if batches %}
-    <div>
-      <label for="clear-batch-id">Batch Scope (optional)</label>
-      <select id="clear-batch-id" name="batch_id">
-        <option value="">-- All Batches --</option>
-        {% for b in batches %}
-        <option value="{{ b }}">{{ b }}</option>
-        {% endfor %}
-      </select>
-    </div>
-    {% endif %}
     <button
       type="submit"
       class="btn btn-danger btn-block"
       {% if unregistered_count == 0 %}disabled{% endif %}
     >Clear Unregistered Tags</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Sessions</h2>
+  <p class="small muted">
+    Reset the session signing key so every paired browser and phone must re-open the pairing link.
+  </p>
+  <form
+    method="post"
+    action="/debug/logout-all-devices"
+    class="stack"
+    data-confirm-phrase="LOG OUT"
+  >
+    <div>
+      <label for="logout-confirm-phrase">Type <span class="mono">LOG OUT</span> to confirm</label>
+      <input
+        id="logout-confirm-phrase"
+        name="confirm_phrase"
+        type="text"
+        placeholder="LOG OUT"
+        autocomplete="off"
+        required
+      >
+    </div>
+    <button type="submit" class="btn btn-danger btn-block" disabled>Log Out All Devices</button>
   </form>
 </section>
 

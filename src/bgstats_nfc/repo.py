@@ -13,6 +13,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from bgstats_nfc.models import (
+    TAG_ID_LENGTH,
     GameRecord,
     ShelfModeState,
     ShelfRecord,
@@ -22,7 +23,6 @@ from bgstats_nfc.models import (
 )
 
 TAG_ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
-TAG_ID_LENGTH = 8
 MAX_COLLISION_RETRIES = 25
 
 _DDB_KEY_FIELDS = {"PK", "SK", "GSI1PK", "GSI1SK"}
@@ -115,55 +115,88 @@ class NfcRepository:
         tags.sort(key=lambda t: (t.created_at, t.tag_id), reverse=True)
         return tags
 
-    def provision_tags(
+    def generate_tag_ids(
         self,
         count: int,
         batch_id: str | None = None,
         id_generator: Callable[[], str] | None = None,
     ) -> list[TagRecord]:
+        """Generate collision-free tag IDs in memory without writing to DynamoDB."""
         if count < 1 or count > 500:
             raise ValueError("count must be between 1 and 500")
         gen = id_generator or generate_random_tag_id
         batch = batch_id or f"batch-{int(time.time())}-{secrets.token_hex(2)}"
-        created: list[TagRecord] = []
+        existing_ids = {t.tag_id for t in self.list_tags()}
+        seen_in_batch: set[str] = set()
+        generated: list[TagRecord] = []
 
         for _ in range(count):
-            reserved: TagRecord | None = None
+            chosen: TagRecord | None = None
             for _attempt in range(MAX_COLLISION_RETRIES):
                 candidate = normalize_tag_id(gen())
+                if candidate in existing_ids or candidate in seen_in_batch:
+                    continue
+                seen_in_batch.add(candidate)
                 now = utc_now_iso()
-                record = TagRecord(
+                chosen = TagRecord(
                     tag_id=candidate,
                     status="UNREGISTERED",
                     batch_id=batch,
                     created_at=now,
                     updated_at=now,
                 )
-                item = record.model_dump()
-                item["PK"] = f"TAG#{candidate}"
-                item["SK"] = "META"
-                item["GSI1PK"] = "ENTITY#TAG"
-                item["GSI1SK"] = f"{now}#{candidate}"
-                try:
-                    self.table.put_item(
-                        Item=item,
-                        ConditionExpression="attribute_not_exists(PK)",
-                    )
-                    reserved = record
-                    break
-                except ClientError as exc:
-                    code = exc.response.get("Error", {}).get("Code", "")
-                    if code == "ConditionalCheckFailedException":
-                        continue
-                    raise
+                break
 
-            if reserved is None:
+            if chosen is None:
                 raise RuntimeError(
-                    f"Exhausted {MAX_COLLISION_RETRIES} collision retries while provisioning tag"
+                    f"Exhausted {MAX_COLLISION_RETRIES} collision retries while generating tag ID"
                 )
-            created.append(reserved)
+            generated.append(chosen)
 
-        return created
+        return generated
+
+    def provision_tags(
+        self,
+        count: int,
+        batch_id: str | None = None,
+        id_generator: Callable[[], str] | None = None,
+    ) -> list[TagRecord]:
+        """Generate collision-free tag IDs (persisted lazily on first tap/access)."""
+        return self.generate_tag_ids(count=count, batch_id=batch_id, id_generator=id_generator)
+
+    def ensure_tag_provisioned(
+        self,
+        tag_id: str,
+        batch_id: str | None = None,
+    ) -> TagRecord:
+        """Create an UNREGISTERED TagRecord if none exists yet; return existing otherwise."""
+        normalized = normalize_tag_id(tag_id)
+        now = utc_now_iso()
+        record = TagRecord(
+            tag_id=normalized,
+            status="UNREGISTERED",
+            batch_id=batch_id,
+            created_at=now,
+            updated_at=now,
+        )
+        item = record.model_dump()
+        item["PK"] = f"TAG#{normalized}"
+        item["SK"] = "META"
+        item["GSI1PK"] = "ENTITY#TAG"
+        item["GSI1SK"] = f"{now}#{normalized}"
+        try:
+            self.table.put_item(
+                Item=item,
+                ConditionExpression="attribute_not_exists(PK)",
+            )
+            return record
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ConditionalCheckFailedException":
+                existing = self.get_tag(normalized)
+                if existing is not None:
+                    return existing
+            raise
 
     def delete_unregistered_tags(self, batch_id: str | None = None) -> int:
         """Conditionally delete UNREGISTERED tags (optionally scoped to a batch)."""
@@ -300,3 +333,29 @@ class NfcRepository:
 
     def clear_shelf_mode(self, user_id: str) -> None:
         self.table.delete_item(Key={"PK": f"STATE#{user_id}", "SK": "SHELF_MODE"})
+
+    # ------------------------------------------------------------------
+    # Session Version (for Log Out All Devices)
+    # ------------------------------------------------------------------
+
+    def get_session_version(self) -> str:
+        """Return current session signing version, or empty string if never rotated."""
+        resp = self.table.get_item(Key={"PK": "STATE#auth", "SK": "SESSION_VERSION"})
+        item = resp.get("Item")
+        if not item:
+            return ""
+        val = item.get("version")
+        return str(val) if val else ""
+
+    def rotate_session_version(self) -> str:
+        """Generate and persist a new session signing version, invalidating prior cookies."""
+        new_version = secrets.token_hex(16)
+        self.table.put_item(
+            Item={
+                "PK": "STATE#auth",
+                "SK": "SESSION_VERSION",
+                "version": new_version,
+                "updated_at": utc_now_iso(),
+            }
+        )
+        return new_version

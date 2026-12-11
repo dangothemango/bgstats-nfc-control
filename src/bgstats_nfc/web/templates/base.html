@@ -1,8 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="{{ theme | default('cyberpunk') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="{% if theme == '8bit' %}#141026{% elif theme == 'classic' %}#0f1117{% else %}#070811{% endif %}">
   <title>{{ title | default("BG Stats NFC Control") }}</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -19,6 +20,7 @@
       <nav class="nav-links">
         <a href="/" class="nav-link">Home</a>
         <a href="/admin/provision" class="nav-link">Tags</a>
+        <a href="/settings" class="nav-link">Settings</a>
       </nav>
     </header>
 

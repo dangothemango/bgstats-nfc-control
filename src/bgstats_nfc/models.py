@@ -12,7 +12,8 @@ TagStatus = Literal["UNREGISTERED", "REGISTERED"]
 TagType = Literal["GAME", "SHELF", "ACTION"]
 ActionType = Literal["START_TIMER", "END_TIMER"]
 
-_TAG_ID_PATTERN = re.compile(r"^[a-z0-9_-]{3,32}$")
+TAG_ID_LENGTH = 8
+_TAG_ID_PATTERN = re.compile(rf"^[a-z0-9]{{{TAG_ID_LENGTH}}}$")
 
 
 def utc_now_iso() -> str:
@@ -25,7 +26,7 @@ def normalize_tag_id(raw: str) -> str:
     normalized = raw.strip().lower()
     if not _TAG_ID_PATTERN.match(normalized):
         raise ValueError(
-            "Invalid tag ID: must be 3-32 characters using lowercase letters, digits, '-' or '_'."
+            "Invalid tag ID: must be exactly 8 lowercase alphanumeric characters."
         )
     return normalized
 

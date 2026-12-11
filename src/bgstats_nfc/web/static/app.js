@@ -61,125 +61,124 @@
     });
   }
 
-  // 4. Copy Next URL stepper on /admin/provision
-  var stepperDataEl = document.getElementById("unregistered-urls-json");
-  if (stepperDataEl) {
-    var urls = [];
-    try {
-      urls = JSON.parse(stepperDataEl.textContent || "[]");
-    } catch (_err) {
-      urls = [];
-    }
-    var idx = 0;
-    var completedCount = 0;
-    var copySeq = 0;
+  // 4. Generate & Copy tag URL on /admin/provision
+  var provisionForm = document.getElementById("provision-form");
+  var generatedTagBox = document.getElementById("generated-tag-box");
+  if (provisionForm && generatedTagBox) {
+    var generateBtn = document.getElementById("generate-tag-btn");
+    var generatedUrlDisplay = document.getElementById("generated-url-display");
+    var generatedStatusEl = document.getElementById("generated-url-status");
+    var copyGeneratedBtn = document.getElementById("copy-generated-url-btn");
+    var openGeneratedLink = document.getElementById("open-generated-tag-link");
     var copyLabelTimer = null;
-    var display = document.getElementById("stepper-current-url");
-    var statusEl = document.getElementById("stepper-status");
-    var counter = document.getElementById("stepper-counter");
-    var copyBtn = document.getElementById("stepper-copy-btn");
-    var doneBtn = document.getElementById("stepper-done-btn");
-    var nextBtn = document.getElementById("stepper-next-btn");
-    var testLink = document.getElementById("stepper-test-link");
 
-    function copyCurrentUrl(isAuto) {
-      if (urls.length === 0) return;
-      var currentUrl = urls[idx];
+    var copyTextWithFeedback = function (text, buttonEl, defaultLabel) {
+      if (!text) return;
       if (!navigator.clipboard || !navigator.clipboard.writeText) {
-        if (statusEl) {
-          statusEl.textContent = isAuto ? "" : "Clipboard unavailable — copy the URL above.";
+        if (generatedStatusEl) {
+          generatedStatusEl.textContent = "Clipboard unavailable — copy the URL above.";
         }
         return;
       }
-      copySeq += 1;
-      var seq = copySeq;
-      navigator.clipboard.writeText(currentUrl).then(
+      navigator.clipboard.writeText(text).then(
         function () {
-          if (seq !== copySeq) return;
-          if (statusEl) {
-            statusEl.textContent = isAuto ? "Auto-copied to clipboard." : "Copied to clipboard.";
-          }
-          if (!isAuto && copyBtn) {
+          if (generatedStatusEl) generatedStatusEl.textContent = "Copied to clipboard.";
+          if (buttonEl) {
             if (copyLabelTimer) clearTimeout(copyLabelTimer);
-            copyBtn.textContent = "Copied!";
+            buttonEl.textContent = "Copied!";
             copyLabelTimer = setTimeout(function () {
-              copyBtn.textContent = "Copy";
+              buttonEl.textContent = defaultLabel;
             }, 900);
           }
         },
         function () {
-          if (seq !== copySeq) return;
-          if (statusEl) {
-            statusEl.textContent = "Tap Copy to copy this URL.";
+          if (generatedStatusEl) {
+            generatedStatusEl.textContent = "Tap Copy Again to copy this URL.";
           }
         }
       );
+    };
+
+    if (copyGeneratedBtn) {
+      copyGeneratedBtn.addEventListener("click", function () {
+        var currentUrl = generatedUrlDisplay ? (generatedUrlDisplay.textContent || "").trim() : "";
+        copyTextWithFeedback(currentUrl, copyGeneratedBtn, "Copy Again");
+      });
     }
 
-    function renderStepper() {
-      if (!display || !counter) return;
-      if (urls.length === 0) {
-        display.textContent =
-          completedCount > 0
-            ? "All tags in this queue are done!"
-            : "No unregistered tags in this view.";
-        counter.textContent = "0 / 0";
-        if (copyBtn) copyBtn.disabled = true;
-        if (doneBtn) doneBtn.disabled = true;
-        if (nextBtn) nextBtn.disabled = true;
-        if (testLink) testLink.style.display = "none";
-        if (statusEl) {
-          statusEl.textContent =
-            completedCount > 0
-              ? "Completed " + completedCount + " tag" + (completedCount === 1 ? "" : "s") + "."
-              : "";
+    if (typeof window.fetch === "function") {
+      provisionForm.addEventListener("submit", function (evt) {
+        evt.preventDefault();
+        if (generateBtn) generateBtn.disabled = true;
+        if (generatedStatusEl) generatedStatusEl.textContent = "Generating...";
+
+        var fetchPromise = fetch("/api/tags/provision", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ count: 1 }),
+        }).then(function (resp) {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          return resp.json();
+        });
+
+        // Start clipboard write synchronously in the tap gesture via ClipboardItem when supported
+        var clipboardPromise = null;
+        if (
+          navigator.clipboard &&
+          typeof navigator.clipboard.write === "function" &&
+          typeof ClipboardItem !== "undefined"
+        ) {
+          try {
+            var urlBlobPromise = fetchPromise.then(function (data) {
+              var tag = Array.isArray(data.tags) && data.tags[0];
+              if (!tag || !tag.url) throw new Error("No URL returned");
+              return new Blob([tag.url], { type: "text/plain" });
+            });
+            clipboardPromise = navigator.clipboard.write([
+              new ClipboardItem({ "text/plain": urlBlobPromise }),
+            ]);
+          } catch (_err) {
+            clipboardPromise = null;
+          }
         }
-        return;
-      }
-      var currentUrl = urls[idx];
-      display.textContent = currentUrl;
-      counter.textContent = idx + 1 + " / " + urls.length;
-      if (copyBtn) copyBtn.disabled = false;
-      if (doneBtn) doneBtn.disabled = false;
-      if (nextBtn) nextBtn.disabled = false;
-      if (testLink) {
-        var parts = currentUrl.split("/t/");
-        testLink.href = "/t/" + encodeURIComponent(parts[parts.length - 1]);
-        testLink.style.display = "inline-flex";
-      }
-    }
 
-    if (copyBtn) {
-      copyBtn.addEventListener("click", function () {
-        copyCurrentUrl(false);
+        fetchPromise
+          .then(function (data) {
+            var tag = Array.isArray(data.tags) && data.tags[0];
+            if (!tag || !tag.url) throw new Error("No tag returned");
+
+            if (generatedUrlDisplay) generatedUrlDisplay.textContent = tag.url;
+            if (openGeneratedLink) {
+              openGeneratedLink.href = "/t/" + encodeURIComponent(tag.tag_id);
+            }
+            generatedTagBox.hidden = false;
+
+            if (clipboardPromise) {
+              return clipboardPromise.then(
+                function () {
+                  if (generatedStatusEl) generatedStatusEl.textContent = "Copied to clipboard.";
+                },
+                function () {
+                  if (generatedStatusEl) {
+                    generatedStatusEl.textContent = "Tap Copy Again to copy this URL.";
+                  }
+                }
+              );
+            }
+            copyTextWithFeedback(tag.url, null, "");
+            return null;
+          })
+          .catch(function () {
+            if (generatedStatusEl) {
+              generatedStatusEl.textContent = "Failed to generate tag — please try again.";
+            }
+            generatedTagBox.hidden = false;
+          })
+          .finally(function () {
+            if (generateBtn) generateBtn.disabled = false;
+          });
       });
-    }
-
-    if (doneBtn) {
-      doneBtn.addEventListener("click", function () {
-        if (urls.length === 0) return;
-        urls.splice(idx, 1);
-        completedCount += 1;
-        if (idx >= urls.length) idx = 0;
-        renderStepper();
-        if (urls.length > 0) {
-          copyCurrentUrl(true);
-        }
-      });
-    }
-
-    if (nextBtn) {
-      nextBtn.addEventListener("click", function () {
-        if (urls.length === 0) return;
-        idx = (idx + 1) % urls.length;
-        renderStepper();
-        copyCurrentUrl(true);
-      });
-    }
-
-    renderStepper();
-    if (urls.length > 0) {
-      copyCurrentUrl(true);
     }
   }
 
@@ -230,8 +229,12 @@
   var regSuggestionsEl = document.getElementById("game-name-suggestions");
   if (regGameNameInput && regSuggestionsEl) {
     var regBggIdInput = document.getElementById("game-bgg-id");
+    var regShelfSelect = document.getElementById("game-shelf-id");
+    var regHighestWinsCheckbox = document.getElementById("game-highest-wins");
+    var regNoPointsCheckbox = document.getElementById("game-no-points");
     var regStatusEl = document.getElementById("game-name-status");
     var regExistingGameSelect = document.getElementById("existing-game-id");
+    var defaultShelfId = regShelfSelect ? regShelfSelect.value : "";
     var autocompleteWrap = regGameNameInput.closest(".autocomplete-wrap");
     var debounceTimer = null;
     var activeController = null;
@@ -274,6 +277,47 @@
       });
     };
 
+    var populateFromExistingOption = function (opt) {
+      if (!opt || !opt.value) {
+        regGameNameInput.value = "";
+        if (regBggIdInput) regBggIdInput.value = "";
+        if (regShelfSelect) regShelfSelect.value = defaultShelfId;
+        if (regHighestWinsCheckbox) regHighestWinsCheckbox.checked = true;
+        if (regNoPointsCheckbox) regNoPointsCheckbox.checked = false;
+        setStatus("");
+        return;
+      }
+      regGameNameInput.value = opt.getAttribute("data-name") || opt.textContent || "";
+      if (regBggIdInput) {
+        regBggIdInput.value = opt.getAttribute("data-bgg-id") || "";
+      }
+      if (regShelfSelect) {
+        var optShelfId = opt.getAttribute("data-shelf-id") || "";
+        regShelfSelect.value = optShelfId || defaultShelfId;
+      }
+      if (regHighestWinsCheckbox) {
+        regHighestWinsCheckbox.checked =
+          opt.getAttribute("data-highest-wins") !== "false";
+      }
+      if (regNoPointsCheckbox) {
+        regNoPointsCheckbox.checked = opt.getAttribute("data-no-points") === "true";
+      }
+      closeMenu();
+      setStatus(
+        "Populated from " +
+          regGameNameInput.value +
+          " — edit fields above if needed, then tap Save Game Tag."
+      );
+    };
+
+    if (regExistingGameSelect) {
+      regExistingGameSelect.addEventListener("change", function () {
+        var selectedOpt =
+          regExistingGameSelect.options[regExistingGameSelect.selectedIndex] || null;
+        populateFromExistingOption(selectedOpt);
+      });
+    }
+
     var selectItem = function (item) {
       regGameNameInput.value = item.name;
       if (regBggIdInput) {
@@ -282,22 +326,22 @@
       if (regExistingGameSelect) {
         if (item.game_id && item.has_tag === false) {
           regExistingGameSelect.value = item.game_id;
+          var matchedOpt =
+            regExistingGameSelect.options[regExistingGameSelect.selectedIndex] || null;
+          if (matchedOpt && matchedOpt.value === item.game_id) {
+            populateFromExistingOption(matchedOpt);
+            return;
+          }
         } else {
           regExistingGameSelect.value = "";
         }
       }
       closeMenu();
-      if (regExistingGameSelect && item.game_id && item.has_tag === false) {
-        setStatus(
-          "Linked to tagless game " + item.name + " — tap Save Game Tag to connect."
-        );
-      } else {
-        setStatus(
-          item.bgg_id != null
-            ? "Selected " + item.name + " (BGG #" + item.bgg_id + ")"
-            : "Selected " + item.name
-        );
-      }
+      setStatus(
+        item.bgg_id != null
+          ? "Selected " + item.name + " (BGG #" + item.bgg_id + ")"
+          : "Selected " + item.name
+      );
     };
 
     var renderSuggestions = function (items) {
@@ -385,9 +429,6 @@
     };
 
     regGameNameInput.addEventListener("input", function () {
-      if (regExistingGameSelect) {
-        regExistingGameSelect.value = "";
-      }
       var query = (regGameNameInput.value || "").trim();
       if (debounceTimer) clearTimeout(debounceTimer);
       if (query.length < 2) {
@@ -448,4 +489,38 @@
       }
     });
   });
+
+  // 9. Phrase-gated destructive forms ([data-confirm-phrase])
+  document.querySelectorAll("form[data-confirm-phrase]").forEach(function (formEl) {
+    var expected = (formEl.getAttribute("data-confirm-phrase") || "").trim().toUpperCase();
+    var phraseInput = formEl.querySelector('input[name="confirm_phrase"]');
+    var submitBtn = formEl.querySelector('button[type="submit"]');
+    if (!expected || !phraseInput || !submitBtn) return;
+
+    var syncState = function () {
+      var matches = (phraseInput.value || "").trim().toUpperCase() === expected;
+      submitBtn.disabled = !matches;
+    };
+
+    phraseInput.addEventListener("input", syncState);
+    formEl.addEventListener("submit", function (evt) {
+      if ((phraseInput.value || "").trim().toUpperCase() !== expected) {
+        evt.preventDefault();
+        syncState();
+      }
+    });
+    syncState();
+  });
+
+  // 10. Live theme preview on /settings
+  var themeForm = document.getElementById("theme-form");
+  if (themeForm) {
+    themeForm.querySelectorAll('input[name="theme"]').forEach(function (radio) {
+      radio.addEventListener("change", function () {
+        if (radio.checked) {
+          document.documentElement.setAttribute("data-theme", radio.value);
+        }
+      });
+    });
+  }
 })();

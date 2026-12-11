@@ -9,9 +9,13 @@ from bgstats_nfc.repo import MAX_COLLISION_RETRIES, NfcRepository
 
 
 def test_normalize_tag_id_validation() -> None:
-    assert normalize_tag_id("  AbC123_- ") == "abc123_-"
+    assert normalize_tag_id("  AbC12345 ") == "abc12345"
     with pytest.raises(ValueError):
-        normalize_tag_id("ab")
+        normalize_tag_id("abc1234")
+    with pytest.raises(ValueError):
+        normalize_tag_id("abc123456")
+    with pytest.raises(ValueError):
+        normalize_tag_id("wp-admin")
     with pytest.raises(ValueError):
         normalize_tag_id("bad/tag!")
 
@@ -20,15 +24,18 @@ def test_provision_tags_retries_on_collision(repo: NfcRepository) -> None:
     repo.upsert_tag(TagRecord(tag_id="taken001", status="UNREGISTERED"))
 
     candidates = iter(["taken001", "taken001", "fresh001", "fresh001", "fresh002"])
-    created = repo.provision_tags(
+    generated = repo.generate_tag_ids(
         count=2,
         batch_id="batch-test",
         id_generator=lambda: next(candidates),
     )
 
-    assert [t.tag_id for t in created] == ["fresh001", "fresh002"]
-    assert all(t.status == "UNREGISTERED" for t in created)
-    assert all(t.batch_id == "batch-test" for t in created)
+    assert [t.tag_id for t in generated] == ["fresh001", "fresh002"]
+    assert all(t.status == "UNREGISTERED" for t in generated)
+    assert all(t.batch_id == "batch-test" for t in generated)
+    # Ephemeral generation does not write generated tags to DynamoDB
+    assert repo.get_tag("fresh001") is None
+    assert repo.get_tag("fresh002") is None
 
 
 def test_provision_tags_raises_when_collisions_exhausted(repo: NfcRepository) -> None:
@@ -42,8 +49,32 @@ def test_provision_tags_raises_when_collisions_exhausted(repo: NfcRepository) ->
         return "always01"
 
     with pytest.raises(RuntimeError, match="collision retries"):
-        repo.provision_tags(count=1, id_generator=always_collides)
+        repo.generate_tag_ids(count=1, id_generator=always_collides)
     assert calls == MAX_COLLISION_RETRIES
+
+
+def test_ensure_tag_provisioned_creates_once_and_preserves_registered(
+    repo: NfcRepository,
+) -> None:
+    assert repo.get_tag("auto0001") is None
+    created = repo.ensure_tag_provisioned("Auto0001")
+    assert created.tag_id == "auto0001"
+    assert created.status == "UNREGISTERED"
+    assert repo.get_tag("auto0001") is not None
+
+    # Registering the tag and calling ensure_tag_provisioned again preserves existing record
+    repo.upsert_tag(
+        TagRecord(
+            tag_id="auto0001",
+            status="REGISTERED",
+            tag_type="GAME",
+            entity_id="gm1",
+        )
+    )
+    preserved = repo.ensure_tag_provisioned("auto0001")
+    assert preserved.status == "REGISTERED"
+    assert preserved.tag_type == "GAME"
+    assert preserved.entity_id == "gm1"
 
 
 def test_crud_games_shelves_and_tags(repo: NfcRepository) -> None:
@@ -120,3 +151,16 @@ def test_delete_unregistered_tags_preserves_registered_and_supports_batch_filter
     assert repo.get_tag("unreg003") is None
     assert repo.get_tag("reg00001") is not None
     assert repo.delete_unregistered_tags() == 0
+
+
+def test_session_version_defaults_empty_and_rotates(repo: NfcRepository) -> None:
+    assert repo.get_session_version() == ""
+
+    v1 = repo.rotate_session_version()
+    assert len(v1) == 32
+    assert repo.get_session_version() == v1
+
+    v2 = repo.rotate_session_version()
+    assert len(v2) == 32
+    assert v2 != v1
+    assert repo.get_session_version() == v2

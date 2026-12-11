@@ -53,7 +53,16 @@ class TapRouter:
         now = self.clock()
         tag = self.repo.get_tag(tag_id)
 
-        if tag is None or tag.status == "UNREGISTERED" or tag.tag_type is None:
+        if tag is None:
+            self.repo.ensure_tag_provisioned(tag_id)
+            return TapResult(
+                kind="REGISTER",
+                tag_id=tag_id,
+                redirect_url=f"/register/{tag_id}",
+                message="Unregistered tag — ready to bind to a game, shelf, or action.",
+            )
+
+        if tag.status == "UNREGISTERED" or tag.tag_type is None:
             return TapResult(
                 kind="REGISTER",
                 tag_id=tag_id,

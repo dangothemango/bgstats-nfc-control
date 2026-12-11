@@ -17,6 +17,7 @@
 
   <div class="tab-panel {% if active_tab == 'game' %}active{% endif %}" data-tab-panel="game">
     <form method="post" action="/register/{{ tag_id }}/game" class="stack">
+      <input type="hidden" name="form_fields_present" value="1">
       {% if untagged_games %}
       <p class="small muted" style="margin: 0;">
         You have {{ untagged_games | length }} tagless game{% if untagged_games | length != 1 %}s{% endif %} — search by name or pick one below to connect this sticker.
@@ -51,34 +52,30 @@
           {% endfor %}
         </select>
       </div>
-      {% if games %}
+      {% if untagged_games %}
       <div>
-        <label for="existing-game-id">Or Attach to Existing Game (overrides fields above)</label>
+        <label for="existing-game-id">Or Attach to Existing Untagged Game (populates fields above)</label>
         <select id="existing-game-id" name="existing_game_id">
           <option value="">-- Create New Game --</option>
-          {% if untagged_games %}
-          <optgroup label="Games Without an NFC Tag">
-            {% for g in untagged_games %}
-            <option value="{{ g.game_id }}">{{ g.name }}</option>
-            {% endfor %}
-          </optgroup>
-          {% endif %}
-          {% if tagged_games %}
-          <optgroup label="Already Tagged Games">
-            {% for g in tagged_games %}
-            <option value="{{ g.game_id }}">{{ g.name }} (currently {{ g.tag_id }})</option>
-            {% endfor %}
-          </optgroup>
-          {% endif %}
+          {% for g in untagged_games %}
+          <option
+            value="{{ g.game_id }}"
+            data-name="{{ g.name }}"
+            data-bgg-id="{{ g.bgg_id if g.bgg_id is not none else '' }}"
+            data-shelf-id="{{ g.shelf_id or '' }}"
+            data-highest-wins="{{ 'true' if g.highest_wins else 'false' }}"
+            data-no-points="{{ 'true' if g.no_points else 'false' }}"
+          >{{ g.name }}</option>
+          {% endfor %}
         </select>
       </div>
       {% endif %}
       <label class="checkbox-row">
-        <input type="checkbox" name="highest_wins" value="true" checked>
+        <input id="game-highest-wins" type="checkbox" name="highest_wins" value="true" checked>
         <span>Highest score wins</span>
       </label>
       <label class="checkbox-row">
-        <input type="checkbox" name="no_points" value="true">
+        <input id="game-no-points" type="checkbox" name="no_points" value="true">
         <span>Win/loss only (no numeric points)</span>
       </label>
       <button type="submit" class="btn btn-primary btn-block">Save Game Tag</button>

@@ -37,9 +37,35 @@ _WEB_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
 
+THEME_COOKIE_NAME = "bgstats_nfc_theme"
+DEFAULT_THEME = "cyberpunk"
+THEME_OPTIONS: list[dict[str, str]] = [
+    {
+        "id": "cyberpunk",
+        "name": "Cyberpunk HUD",
+        "description": "Neon cyan & magenta arcade terminal with cyber grid.",
+    },
+    {
+        "id": "8bit",
+        "name": "8-Bit Retro",
+        "description": "Classic console RPG frames, hard pixel shadows & gold coin buttons.",
+    },
+    {
+        "id": "classic",
+        "name": "Classic Dark",
+        "description": "Clean rounded slate UI without scanlines or neon glow.",
+    },
+]
+_VALID_THEME_IDS = {opt["id"] for opt in THEME_OPTIONS}
+
+
+def _current_theme(request: Request) -> str:
+    candidate = request.cookies.get(THEME_COOKIE_NAME, "")
+    return candidate if candidate in _VALID_THEME_IDS else DEFAULT_THEME
+
 
 class ProvisionTagsRequest(BaseModel):
-    count: int = Field(default=10, ge=1, le=500)
+    count: int = Field(default=1, ge=1, le=500)
     batch_id: str | None = None
 
 
@@ -93,10 +119,18 @@ def create_app(
     app.state.bgg_client = active_bgg
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
-    templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    templates = Jinja2Templates(
+        directory=str(_TEMPLATES_DIR),
+        context_processors=[lambda req: {"theme": _current_theme(req)}],
+    )
 
     def require_owner(request: Request) -> None:
-        if not verify_owner_request(request, cfg, resolver):
+        if not verify_owner_request(
+            request,
+            cfg,
+            resolver,
+            session_version_provider=active_repo.get_session_version,
+        ):
             raise AuthRequiredError()
 
     @app.exception_handler(AuthRequiredError)
@@ -167,10 +201,11 @@ def create_app(
             )
 
         target = next if is_safe_redirect(next) else "/"
+        session_version = active_repo.get_session_version()
         resp = RedirectResponse(url=target, status_code=303)
         resp.set_cookie(
             key=COOKIE_NAME,
-            value=create_auth_cookie(secret),
+            value=create_auth_cookie(secret, session_version=session_version),
             max_age=DEFAULT_COOKIE_TTL_SECONDS,
             httponly=True,
             secure=cfg.cookie_secure,
@@ -225,20 +260,51 @@ def create_app(
             },
         )
 
+    @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
+    def settings_page(
+        request: Request,
+        saved: bool = Query(default=False),
+    ) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request,
+            name="settings.html",
+            context={
+                "title": "Settings",
+                "themes": THEME_OPTIONS,
+                "saved": saved,
+                "shelf_mode": _active_shelf_mode(),
+            },
+        )
+
+    @app.post("/settings/theme", dependencies=[Depends(require_owner)])
+    def update_theme_submit(theme: str = Form(default=DEFAULT_THEME)) -> RedirectResponse:
+        chosen = theme.strip().lower()
+        if chosen not in _VALID_THEME_IDS:
+            raise HTTPException(status_code=400, detail="Unsupported theme selection.")
+        resp = RedirectResponse(url="/settings?saved=1", status_code=303)
+        resp.set_cookie(
+            key=THEME_COOKIE_NAME,
+            value=chosen,
+            max_age=DEFAULT_COOKIE_TTL_SECONDS,
+            httponly=True,
+            secure=cfg.cookie_secure,
+            samesite="lax",
+            path="/",
+        )
+        return resp
+
     @app.get("/debug", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
     def debug_page(
         request: Request,
         status: str | None = Query(default=None),
     ) -> HTMLResponse:
         unregistered_tags = [t for t in active_repo.list_tags() if t.status == "UNREGISTERED"]
-        batches = sorted({t.batch_id for t in unregistered_tags if t.batch_id})
         return templates.TemplateResponse(
             request=request,
             name="debug.html",
             context={
                 "title": "Debug Tools",
                 "unregistered_count": len(unregistered_tags),
-                "batches": batches,
                 "status_message": _parse_optional_str(status),
                 "shelf_mode": _active_shelf_mode(),
             },
@@ -259,6 +325,20 @@ def create_app(
             url=f"/debug?{urlencode({'status': msg})}",
             status_code=303,
         )
+
+    @app.post("/debug/logout-all-devices", dependencies=[Depends(require_owner)])
+    def debug_logout_all_devices(
+        confirm_phrase: str = Form(default=""),
+    ) -> RedirectResponse:
+        if confirm_phrase.strip().upper() != "LOG OUT":
+            raise HTTPException(
+                status_code=400,
+                detail='Confirmation phrase must be "LOG OUT".',
+            )
+        active_repo.rotate_session_version()
+        resp = RedirectResponse(url="/", status_code=303)
+        resp.delete_cookie(key=COOKIE_NAME, path="/")
+        return resp
 
     @app.get("/t/{tag_id}", dependencies=[Depends(require_owner)])
     def tap_tag(tag_id: str) -> RedirectResponse:
@@ -284,10 +364,10 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         existing_tag = active_repo.get_tag(normalized)
+        if existing_tag is None:
+            existing_tag = active_repo.ensure_tag_provisioned(normalized)
         shelves = active_repo.list_shelves()
-        games = active_repo.list_games()
-        untagged_games = [g for g in games if not g.tag_id]
-        tagged_games = [g for g in games if g.tag_id]
+        untagged_games = [g for g in active_repo.list_games() if not g.tag_id]
         return templates.TemplateResponse(
             request=request,
             name="register.html",
@@ -297,9 +377,7 @@ def create_app(
                 "tag_url": _tag_url(normalized),
                 "existing_tag": existing_tag,
                 "shelves": shelves,
-                "games": games,
                 "untagged_games": untagged_games,
-                "tagged_games": tagged_games,
                 "active_tab": tab if tab in {"game", "shelf", "action"} else "game",
                 "shelf_mode": _active_shelf_mode(),
             },
@@ -314,18 +392,22 @@ def create_app(
         existing_game_id: str | None = Form(default=None),
         highest_wins: str | None = Form(default=None),
         no_points: str | None = Form(default=None),
+        form_fields_present: str | None = Form(default=None),
     ) -> RedirectResponse:
         parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
+        kwargs: dict[str, Any] = {
+            "name": name,
+            "existing_game_id": _parse_optional_str(existing_game_id),
+            "highest_wins": highest_wins is not None,
+            "no_points": no_points is not None,
+            "update_scoring_flags": form_fields_present is not None,
+        }
+        if bgg_id is not None:
+            kwargs["bgg_id"] = parsed_bgg_id
+        if shelf_id is not None:
+            kwargs["shelf_id"] = _parse_optional_str(shelf_id)
         try:
-            game = _registration().register_game_tag(
-                tag_id,
-                name=name,
-                bgg_id=parsed_bgg_id,
-                shelf_id=_parse_optional_str(shelf_id),
-                existing_game_id=_parse_optional_str(existing_game_id),
-                highest_wins=highest_wins is not None,
-                no_points=no_points is not None,
-            )
+            game = _registration().register_game_tag(tag_id, **kwargs)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return RedirectResponse(url=f"/games/{game.game_id}", status_code=303)
@@ -602,19 +684,14 @@ def create_app(
         active_repo.put_game(game.model_copy(update=update_fields))
         return RedirectResponse(url=f"/games/{game_id}", status_code=303)
 
-    @app.get(
-        "/admin/provision",
-        response_class=HTMLResponse,
-        dependencies=[Depends(require_owner)],
-    )
-    def admin_provision_page(
+    def _render_provision_page(
         request: Request,
-        batch_id: str | None = Query(default=None),
-        sync_status: str | None = Query(default=None),
+        *,
+        sync_status: str | None = None,
+        generated_tag_id: str | None = None,
+        generated_url: str | None = None,
     ) -> HTMLResponse:
-        selected_batch = _parse_optional_str(batch_id)
-        all_tags = active_repo.list_tags(batch_id=selected_batch)
-        unregistered_tags = [t for t in all_tags if t.status == "UNREGISTERED"]
+        all_tags = active_repo.list_tags()
         recent_tags = all_tags[:50]
 
         has_game_tags = any(
@@ -655,35 +732,43 @@ def create_app(
                 }
             )
 
-        unregistered_urls = [_tag_url(t.tag_id) for t in unregistered_tags]
         return templates.TemplateResponse(
             request=request,
             name="provision.html",
             context={
                 "title": "Provision NFC Tags",
-                "batch_id": selected_batch,
                 "tag_items": tag_items,
-                "unregistered_urls": unregistered_urls,
+                "generated_tag_id": generated_tag_id,
+                "generated_url": generated_url,
                 "sync_status": sync_status,
                 "shelf_mode": _active_shelf_mode(),
             },
         )
 
-    @app.post("/admin/provision", dependencies=[Depends(require_owner)])
-    def admin_provision_submit(
-        count: int = Form(default=10),
-        batch_id: str | None = Form(default=None),
-    ) -> RedirectResponse:
-        if count < 1 or count > 500:
-            raise HTTPException(status_code=400, detail="count must be between 1 and 500")
-        created = active_repo.provision_tags(
-            count=count,
-            batch_id=_parse_optional_str(batch_id),
+    @app.get(
+        "/admin/provision",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def admin_provision_page(
+        request: Request,
+        sync_status: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        return _render_provision_page(request, sync_status=sync_status)
+
+    @app.post(
+        "/admin/provision",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_owner)],
+    )
+    def admin_provision_submit(request: Request) -> HTMLResponse:
+        generated = active_repo.generate_tag_ids(count=1)
+        tag = generated[0]
+        return _render_provision_page(
+            request,
+            generated_tag_id=tag.tag_id,
+            generated_url=_tag_url(tag.tag_id),
         )
-        created_batch = created[0].batch_id if created else ""
-        query = urlencode({"batch_id": created_batch}) if created_batch else ""
-        target = f"/admin/provision?{query}" if query else "/admin/provision"
-        return RedirectResponse(url=target, status_code=303)
 
     @app.get("/admin/provision/export.csv", dependencies=[Depends(require_owner)])
     def admin_export_csv(batch_id: str | None = Query(default=None)) -> Response:
@@ -802,7 +887,7 @@ def create_app(
 
     @app.post("/api/tags/provision", dependencies=[Depends(require_owner)])
     def api_provision_tags(body: ProvisionTagsRequest) -> dict[str, Any]:
-        tags = active_repo.provision_tags(
+        tags = active_repo.generate_tag_ids(
             count=body.count,
             batch_id=_parse_optional_str(body.batch_id),
         )

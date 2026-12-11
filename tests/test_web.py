@@ -72,27 +72,31 @@ def test_full_end_to_end_http_workflow(repo: NfcRepository) -> None:
     client = _make_client(repo)
     assert client.get("/auth/setup?token=test-secret-token").status_code == 200
 
-    # 1. Provision batch of 2 tags and export CSV
+    # 1. Generate batch of 2 tag IDs ephemerally (not stored in DynamoDB yet)
     r_prov = client.post(
-        "/admin/provision",
-        data={"count": "2", "batch_id": "pack-1"},
-        follow_redirects=False,
+        "/api/tags/provision",
+        json={"count": 2, "batch_id": "pack-1"},
     )
-    assert r_prov.status_code == 303
-    assert "batch_id=pack-1" in r_prov.headers["location"]
+    assert r_prov.status_code == 200
+    prov_tags = r_prov.json()["tags"]
+    assert len(prov_tags) == 2
+    shelf_tag_id = prov_tags[0]["tag_id"]
+    game_tag_id = prov_tags[1]["tag_id"]
+    assert repo.list_tags() == []
 
-    r_csv = client.get("/admin/provision/export.csv?batch_id=pack-1")
-    assert r_csv.status_code == 200
-    assert "text/csv" in r_csv.headers["content-type"]
-    lines = r_csv.text.strip().splitlines()
-    assert len(lines) == 3  # header + 2 tags
-    shelf_tag_id = lines[1].split(",")[0]
-    game_tag_id = lines[2].split(",")[0]
+    # Revisiting /admin/provision shows Generate & Copy with no pre-generated URL
+    r_prov_page = client.get("/admin/provision")
+    assert r_prov_page.status_code == 200
+    assert 'id="generate-tag-btn"' in r_prov_page.text
+    assert 'id="generated-tag-box" class="stepper-box stack" hidden' in r_prov_page.text
 
-    # 2. Tap unregistered tag -> PRG 303 to /register/{id}
+    # 2. Tap unregistered tag -> auto-provisions it in DynamoDB & redirects 303 to /register/{id}
     r_tap_unreg = client.get(f"/t/{shelf_tag_id}", follow_redirects=False)
     assert r_tap_unreg.status_code == 303
     assert r_tap_unreg.headers["location"] == f"/register/{shelf_tag_id}"
+    auto_shelf_tag = repo.get_tag(shelf_tag_id)
+    assert auto_shelf_tag is not None
+    assert auto_shelf_tag.status == "UNREGISTERED"
 
     # 3. Register Shelf tag
     r_reg_shelf = client.post(
@@ -169,6 +173,13 @@ def test_full_end_to_end_http_workflow(repo: NfcRepository) -> None:
     )
     assert r_edit.status_code == 303
     assert repo.get_game(game_id).name == "Cascadia Landmarks"  # type: ignore[union-attr]
+
+    # 11. Stored tags CSV export includes both registered tags
+    r_csv = client.get("/admin/provision/export.csv")
+    assert r_csv.status_code == 200
+    assert "text/csv" in r_csv.headers["content-type"]
+    assert shelf_tag_id in r_csv.text
+    assert game_tag_id in r_csv.text
 
 
 def test_bearer_api_routes(repo: NfcRepository) -> None:
@@ -286,20 +297,14 @@ def test_admin_provision_shows_registered_entity_names(repo: NfcRepository) -> N
     client = _make_client(repo)
     assert client.get("/auth/setup?token=test-secret-token").status_code == 200
 
-    r_prov = client.post(
-        "/admin/provision",
-        data={"count": "3", "batch_id": "pack-names"},
-        follow_redirects=False,
-    )
-    assert r_prov.status_code == 303
+    game_tag_id = "tagg0001"
+    shelf_tag_id = "tags0002"
+    unreg_tag_id = "tagu0003"
 
-    r_csv = client.get("/admin/provision/export.csv?batch_id=pack-names")
-    assert r_csv.status_code == 200
-    lines = r_csv.text.strip().splitlines()
-    assert len(lines) == 4
-    game_tag_id = lines[1].split(",")[0]
-    shelf_tag_id = lines[2].split(",")[0]
-    unreg_tag_id = lines[3].split(",")[0]
+    # Tap all 3 tags -> auto-provisions them in DynamoDB
+    assert client.get(f"/t/{game_tag_id}", follow_redirects=False).status_code == 303
+    assert client.get(f"/t/{shelf_tag_id}", follow_redirects=False).status_code == 303
+    assert client.get(f"/t/{unreg_tag_id}", follow_redirects=False).status_code == 303
 
     r_reg_game = client.post(
         f"/register/{game_tag_id}/game",
@@ -317,9 +322,12 @@ def test_admin_provision_shows_registered_entity_names(repo: NfcRepository) -> N
     assert r_reg_shelf.status_code == 303
     shelf_id = r_reg_shelf.headers["location"].split("/")[-1]
 
-    r_page = client.get("/admin/provision?batch_id=pack-names")
+    r_page = client.get("/admin/provision")
     assert r_page.status_code == 200
     html = r_page.text
+
+    # No pre-generated URL shown when visiting /admin/provision
+    assert 'id="generated-tag-box" class="stepper-box stack" hidden' in html
 
     assert "Cascadia" in html
     assert f'href="/games/{game_id}"' in html
@@ -331,14 +339,13 @@ def test_admin_provision_shows_registered_entity_names(repo: NfcRepository) -> N
 
     assert unreg_tag_id in html
     assert "UNREGISTERED" in html
-    assert 'id="stepper-copy-btn"' in html
-    assert ">Copy<" in html
-    assert 'id="stepper-done-btn"' in html
-    assert "Done &amp; Next" in html
-    assert 'id="stepper-next-btn"' in html
-    assert ">Skip<" in html
-    assert 'id="stepper-status"' in html
-    assert "Copy &amp; Next" not in html
+    assert 'id="generate-tag-btn"' in html
+    assert "Generate &amp; Copy" in html
+    assert 'id="copy-generated-url-btn"' in html
+    assert 'id="open-generated-tag-link"' in html
+    assert 'id="prov-count"' not in html
+    assert 'id="prov-batch"' not in html
+    assert 'id="stepper-done-btn"' not in html
 
 
 def test_home_game_search_and_shelf_filter(repo: NfcRepository) -> None:
@@ -618,47 +625,36 @@ def test_debug_clear_unregistered_tags(repo: NfcRepository) -> None:
     assert client.post("/debug/clear-unregistered-tags").status_code == 401
     assert client.get("/auth/setup?token=test-secret-token").status_code == 200
 
-    # Provision two batches, register one tag from batch-a
-    client.post("/admin/provision", data={"count": "2", "batch_id": "batch-a"})
-    client.post("/admin/provision", data={"count": "2", "batch_id": "batch-b"})
-    csv_a = client.get("/admin/provision/export.csv?batch_id=batch-a").text.strip().splitlines()
-    reg_tag_id = csv_a[1].split(",")[0]
-    unreg_a_id = csv_a[2].split(",")[0]
+    # Seed two batches of stored tags, register one tag from batch-a
+    from bgstats_nfc.models import TagRecord
+
+    reg_tag_id = "clra0001"
+    unreg_a_id = "clra0002"
+    repo.upsert_tag(TagRecord(tag_id=reg_tag_id, status="UNREGISTERED", batch_id="batch-a"))
+    repo.upsert_tag(TagRecord(tag_id=unreg_a_id, status="UNREGISTERED", batch_id="batch-a"))
+    repo.upsert_tag(TagRecord(tag_id="clrb0001", status="UNREGISTERED", batch_id="batch-b"))
+    repo.upsert_tag(TagRecord(tag_id="clrb0002", status="UNREGISTERED", batch_id="batch-b"))
     client.post(f"/register/{reg_tag_id}/game", data={"name": "Cascadia"}, follow_redirects=False)
 
-    # /debug shows 3 unregistered tags and both batches
+    # /debug shows 3 unregistered tags without batch scope dropdown
     r_debug = client.get("/debug")
     assert r_debug.status_code == 200
     assert "<strong>3</strong> unregistered tags" in r_debug.text
-    assert '<option value="batch-a">batch-a</option>' in r_debug.text
-    assert '<option value="batch-b">batch-b</option>' in r_debug.text
+    assert 'id="clear-batch-id"' not in r_debug.text
 
-    # Clear only batch-a -> removes 1 unregistered tag, preserves reg_tag_id and batch-b
-    r_clear_a = client.post(
-        "/debug/clear-unregistered-tags",
-        data={"batch_id": "batch-a"},
-        follow_redirects=False,
-    )
-    assert r_clear_a.status_code == 303
-    assert r_clear_a.headers["location"].startswith("/debug?status=")
-    r_after_a = client.get(r_clear_a.headers["location"])
-    assert r_after_a.status_code == 200
-    assert "Cleared 1 unregistered tag from batch batch-a." in r_after_a.text
-    assert "<strong>2</strong> unregistered tags" in r_after_a.text
-    assert repo.get_tag(unreg_a_id) is None
-    assert repo.get_tag(reg_tag_id) is not None
-
-    # Clear all remaining unregistered tags
+    # Clear all unregistered tags -> removes 3 unregistered tags, preserves reg_tag_id
     r_clear_all = client.post(
         "/debug/clear-unregistered-tags",
-        data={"batch_id": ""},
+        data={},
         follow_redirects=False,
     )
     assert r_clear_all.status_code == 303
+    assert r_clear_all.headers["location"].startswith("/debug?status=")
     r_after_all = client.get(r_clear_all.headers["location"])
     assert r_after_all.status_code == 200
-    assert "Cleared 2 unregistered tags." in r_after_all.text
+    assert "Cleared 3 unregistered tags." in r_after_all.text
     assert "<strong>0</strong> unregistered tags" in r_after_all.text
+    assert repo.get_tag(unreg_a_id) is None
     assert repo.get_tag(reg_tag_id) is not None
 
 
@@ -734,16 +730,37 @@ def test_create_tagless_game_and_connect_unregistered_tag(repo: NfcRepository) -
     assert results[0]["game_id"] == game_id
     assert results[0]["has_tag"] is False
 
-    # Unregistered tag page lists "Ark Nova" under Games Without an NFC Tag
+    # Add an already-tagged game to verify it is excluded from the attach dropdown
+    client.post(
+        "/register/gm000001/game",
+        data={"name": "Wingspan", "bgg_id": "266192"},
+        follow_redirects=False,
+    )
+
+    # Unregistered tag page lists only untagged games with data-* attrs for populating fields
     r_reg_page = client.get("/register/newtag99")
     assert r_reg_page.status_code == 200
-    assert 'label="Games Without an NFC Tag"' in r_reg_page.text
-    assert f'<option value="{game_id}">Ark Nova</option>' in r_reg_page.text
+    assert "populates fields above" in r_reg_page.text
+    assert "overrides fields above" not in r_reg_page.text
+    assert f'value="{game_id}"' in r_reg_page.text
+    assert 'data-name="Ark Nova"' in r_reg_page.text
+    assert 'data-bgg-id="342942"' in r_reg_page.text
+    assert 'data-highest-wins="true"' in r_reg_page.text
+    assert 'data-no-points="false"' in r_reg_page.text
+    assert "Wingspan" not in r_reg_page.text
+    assert "Already Tagged Games" not in r_reg_page.text
 
-    # Connecting the tag attaches tag_id (and shelf_id when unset) without duplicating game
+    # Connecting the tag with edited fields updates the existing game in place
     r_connect = client.post(
         "/register/newtag99/game",
-        data={"existing_game_id": game_id, "shelf_id": shelf_id},
+        data={
+            "form_fields_present": "1",
+            "existing_game_id": game_id,
+            "name": "Ark Nova: Marine Worlds",
+            "bgg_id": "368966",
+            "shelf_id": shelf_id,
+            "no_points": "true",
+        },
         follow_redirects=False,
     )
     assert r_connect.status_code == 303
@@ -752,9 +769,162 @@ def test_create_tagless_game_and_connect_unregistered_tag(repo: NfcRepository) -
     updated = repo.get_game(game_id)
     assert updated is not None
     assert updated.tag_id == "newtag99"
+    assert updated.name == "Ark Nova: Marine Worlds"
+    assert updated.bgg_id == 368966
     assert updated.shelf_id == shelf_id
-    assert len(repo.list_games()) == 1
+    assert updated.highest_wins is False
+    assert updated.no_points is True
+    assert len(repo.list_games()) == 2
+
+    # With 0 untagged games remaining, existing-game-id dropdown is hidden
+    r_reg_none = client.get("/register/other001")
+    assert r_reg_none.status_code == 200
+    assert 'id="existing-game-id"' not in r_reg_none.text
 
     r_tap = client.get("/t/newtag99", follow_redirects=False)
     assert r_tap.status_code == 303
     assert r_tap.headers["location"] == f"/games/{game_id}"
+
+
+def test_post_admin_provision_is_ephemeral_and_refresh_queue_is_empty(
+    repo: NfcRepository,
+) -> None:
+    import re
+
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # POST /admin/provision returns 200 with 1 generated URL without writing to DB
+    r_post = client.post("/admin/provision", follow_redirects=False)
+    assert r_post.status_code == 200
+    assert repo.list_tags() == []
+
+    match = re.search(
+        r'<div id="generated-url-display" class="url-preview mono">(.*?)</div>',
+        r_post.text,
+    )
+    assert match is not None
+    generated_url = match.group(1).strip()
+    assert "/t/" in generated_url
+
+    # Refreshing / visiting GET /admin/provision hides the box and starts with no URL
+    r_refresh = client.get("/admin/provision")
+    assert r_refresh.status_code == 200
+    assert 'id="generated-tag-box" class="stepper-box stack" hidden' in r_refresh.text
+    assert '<div id="generated-url-display" class="url-preview mono"></div>' in r_refresh.text
+
+    # First tap/access on the generated URL auto-provisions it in DynamoDB
+    generated_tag_id = generated_url.split("/t/")[-1]
+    assert repo.get_tag(generated_tag_id) is None
+    r_reg = client.get(f"/register/{generated_tag_id}")
+    assert r_reg.status_code == 200
+    stored = repo.get_tag(generated_tag_id)
+    assert stored is not None
+    assert stored.status == "UNREGISTERED"
+
+
+def test_invalid_length_tag_ids_rejected_without_provisioning(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    for bad_path in ("/t/short", "/t/toolong99", "/t/wp-admin", "/register/short"):
+        resp = client.get(bad_path, follow_redirects=False)
+        assert resp.status_code == 400
+    assert repo.list_tags() == []
+
+
+def test_debug_logout_all_devices_invalidates_all_cookies(repo: NfcRepository) -> None:
+    device_a = _make_client(repo)
+    device_b = _make_client(repo)
+
+    # Unauthenticated POST returns 401
+    assert device_a.post("/debug/logout-all-devices").status_code == 401
+
+    # Pair both devices
+    assert device_a.get("/auth/setup?token=test-secret-token").status_code == 200
+    assert device_b.get("/auth/setup?token=test-secret-token").status_code == 200
+    assert device_a.get("/").status_code == 200
+    assert device_b.get("/").status_code == 200
+
+    # /debug shows Log Out All Devices form gated by confirmation phrase
+    r_debug = device_a.get("/debug")
+    assert r_debug.status_code == 200
+    assert 'action="/debug/logout-all-devices"' in r_debug.text
+    assert 'id="logout-confirm-phrase"' in r_debug.text
+    assert 'data-confirm-phrase="LOG OUT"' in r_debug.text
+    assert "Log Out All Devices" in r_debug.text
+
+    # Missing or wrong confirmation phrase is rejected (400) and leaves sessions active
+    assert device_a.post("/debug/logout-all-devices", data={}).status_code == 400
+    assert (
+        device_a.post("/debug/logout-all-devices", data={"confirm_phrase": "nope"}).status_code
+        == 400
+    )
+    assert device_a.get("/").status_code == 200
+    assert device_b.get("/").status_code == 200
+
+    # Valid confirmation phrase (case-insensitive) logs out both Device A and Device B
+    r_logout = device_a.post(
+        "/debug/logout-all-devices",
+        data={"confirm_phrase": "log out"},
+        follow_redirects=False,
+    )
+    assert r_logout.status_code == 303
+    assert r_logout.headers["location"] == "/"
+
+    assert device_a.get("/").status_code == 401
+    assert device_b.get("/").status_code == 401
+
+    # Re-pairing Device A works while Device B remains logged out
+    assert device_a.get("/auth/setup?token=test-secret-token").status_code == 200
+    assert device_a.get("/").status_code == 200
+    assert device_b.get("/").status_code == 401
+
+
+def test_settings_theme_selector_persists_cookie(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+
+    assert client.get("/settings").status_code == 401
+    assert client.post("/settings/theme", data={"theme": "8bit"}).status_code == 401
+
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Default theme is cyberpunk and top nav links to /settings
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert 'data-theme="cyberpunk"' in r_home.text
+    assert 'href="/settings"' in r_home.text
+
+    # /settings displays all three theme options
+    r_settings = client.get("/settings")
+    assert r_settings.status_code == 200
+    for theme_id in ("cyberpunk", "8bit", "classic"):
+        assert f'value="{theme_id}"' in r_settings.text
+
+    # Invalid theme is rejected
+    assert client.post("/settings/theme", data={"theme": "vaporwave"}).status_code == 400
+
+    # Selecting 8bit persists via cookie across all pages
+    r_set_8bit = client.post(
+        "/settings/theme",
+        data={"theme": "8bit"},
+        follow_redirects=False,
+    )
+    assert r_set_8bit.status_code == 303
+    assert r_set_8bit.headers["location"] == "/settings?saved=1"
+    assert r_set_8bit.cookies.get("bgstats_nfc_theme") == "8bit"
+
+    r_settings_8bit = client.get("/settings?saved=1")
+    assert r_settings_8bit.status_code == 200
+    assert "Display style updated." in r_settings_8bit.text
+    assert 'data-theme="8bit"' in r_settings_8bit.text
+    assert 'data-theme="8bit"' in client.get("/").text
+
+    # Switching to classic updates cookie and rendered theme
+    r_set_classic = client.post(
+        "/settings/theme",
+        data={"theme": "classic"},
+        follow_redirects=False,
+    )
+    assert r_set_classic.status_code == 303
+    assert 'data-theme="classic"' in client.get("/").text
