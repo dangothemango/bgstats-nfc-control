@@ -903,6 +903,9 @@ def test_settings_theme_selector_persists_cookie(repo: NfcRepository) -> None:
     assert r_settings.status_code == 200
     for theme_id in ("cyberpunk", "8bit", "classic"):
         assert f'value="{theme_id}"' in r_settings.text
+    assert "Collection &amp; Plays" not in r_settings.text
+    assert 'href="/players"' not in r_settings.text
+    assert 'href="/plays"' not in r_settings.text
 
     # Invalid theme is rejected
     assert client.post("/settings/theme", data={"theme": "vaporwave"}).status_code == 400
