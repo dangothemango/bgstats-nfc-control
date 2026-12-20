@@ -157,3 +157,30 @@ def test_action_tag_routing_table_timers(repo: NfcRepository) -> None:
     assert res_skip.redirect_url == (
         f"/sessions/{staged2.session_id}/scorecard?event=stopped_without_start"
     )
+
+
+def test_unregistered_tag_tap_refreshes_active_shelf_mode_only(repo: NfcRepository) -> None:
+    clock = FakeClock(initial=5_000)
+    reg = RegistrationService(repo)
+    router = TapRouter(repo, shelf_timeout_seconds=300, clock=clock)
+
+    reg.register_shelf_tag("shelfa01", name="Kallax A1", room="Den")
+    router.handle_tap("shelfa01", "owner")
+    assert repo.get_shelf_mode("owner", now_epoch=clock()).expires_at == 5_300  # type: ignore[union-attr]
+
+    # Tapping a brand-new unregistered tag refreshes TTL
+    clock.advance(200)
+    res_new = router.handle_tap("newtag01", "owner")
+    assert res_new.kind == "REGISTER"
+    assert repo.get_shelf_mode("owner", now_epoch=clock()).expires_at == 5_500  # type: ignore[union-attr]
+
+    # Tapping an existing UNREGISTERED tag also refreshes TTL
+    clock.advance(200)
+    res_existing = router.handle_tap("newtag01", "owner")
+    assert res_existing.kind == "REGISTER"
+    assert repo.get_shelf_mode("owner", now_epoch=clock()).expires_at == 5_700  # type: ignore[union-attr]
+
+    # Once expired, tapping an unregistered tag must NOT revive Shelf Mode
+    clock.advance(301)
+    router.handle_tap("newtag02", "owner")
+    assert repo.get_shelf_mode("owner", now_epoch=clock()) is None

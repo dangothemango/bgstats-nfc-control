@@ -1663,3 +1663,60 @@ def test_admin_generate_csv_downloads_unique_tags_without_persisting(
 
     # Generating CSV does not pre-write unregistered tags to DynamoDB
     assert [t.tag_id for t in repo.list_tags()] == ["taken001"]
+
+
+def test_shelf_mode_timer_resets_when_registering_or_adding_games(repo: NfcRepository) -> None:
+    import time as _time
+
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Register a shelf and enter Shelf Mode
+    r_shelf = client.post(
+        "/register/shref001/shelf",
+        data={"name": "Kallax A1", "room": "Game Room"},
+        follow_redirects=False,
+    )
+    shelf_id = r_shelf.headers["location"].split("/")[-1]
+    assert client.get("/t/shref001", follow_redirects=False).status_code == 303
+
+    # Shorten expires_at to simulate 20s remaining
+    now = int(_time.time())
+    state = repo.get_shelf_mode("owner", now_epoch=now)
+    assert state is not None
+    repo.set_shelf_mode(state.model_copy(update={"expires_at": now + 20}))
+
+    # Opening /register/{tag_id} extends expires_at
+    assert client.get("/register/gmref001").status_code == 200
+    after_open = repo.get_shelf_mode("owner")
+    assert after_open is not None and after_open.expires_at >= now + 250
+
+    # Shorten again, register a game onto the active shelf -> extends TTL and counts +1
+    now2 = int(_time.time())
+    repo.set_shelf_mode(after_open.model_copy(update={"expires_at": now2 + 15}))
+    r_reg = client.post(
+        "/register/gmref001/game",
+        data={"name": "Wingspan", "shelf_id": shelf_id, "scoring_mode": "highest"},
+        follow_redirects=False,
+    )
+    assert r_reg.status_code == 303
+    after_reg = repo.get_shelf_mode("owner")
+    assert after_reg is not None
+    assert after_reg.expires_at >= now2 + 250
+    assert after_reg.assigned_count == 1
+    assert after_reg.assigned_game_names == ["Wingspan"]
+
+    # Shorten again, add a tagless game onto the active shelf -> extends TTL and counts +1
+    now3 = int(_time.time())
+    repo.set_shelf_mode(after_reg.model_copy(update={"expires_at": now3 + 15}))
+    r_new = client.post(
+        "/games/new",
+        data={"name": "Cascadia", "shelf_id": shelf_id, "scoring_mode": "highest"},
+        follow_redirects=False,
+    )
+    assert r_new.status_code == 303
+    after_new = repo.get_shelf_mode("owner")
+    assert after_new is not None
+    assert after_new.expires_at >= now3 + 250
+    assert after_new.assigned_count == 2
+    assert after_new.assigned_game_names == ["Wingspan", "Cascadia"]

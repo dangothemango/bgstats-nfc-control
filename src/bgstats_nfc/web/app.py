@@ -614,6 +614,7 @@ def create_app(
         existing_tag = active_repo.get_tag(normalized)
         if existing_tag is None:
             existing_tag = active_repo.ensure_tag_provisioned(normalized)
+        active_repo.refresh_shelf_mode(cfg.default_user_id, cfg.shelf_mode_timeout_seconds)
         shelves = active_repo.list_shelves()
         untagged_games = [g for g in active_repo.list_games() if not g.tag_id]
         return _render(
@@ -663,6 +664,11 @@ def create_app(
             game = _registration().register_game_tag(tag_id, **kwargs)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        active_repo.refresh_shelf_mode(
+            cfg.default_user_id,
+            cfg.shelf_mode_timeout_seconds,
+            assigned_game=game,
+        )
         return RedirectResponse(url=f"/games/{game.game_id}", status_code=303)
 
     @app.post("/register/{tag_id}/shelf", dependencies=[Depends(require_owner)])
@@ -823,6 +829,7 @@ def create_app(
         dependencies=[Depends(require_owner)],
     )
     def new_game_page(request: Request) -> HTMLResponse:
+        active_repo.refresh_shelf_mode(cfg.default_user_id, cfg.shelf_mode_timeout_seconds)
         return _render(
             request,
             "new_game.html",
@@ -855,6 +862,11 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        active_repo.refresh_shelf_mode(
+            cfg.default_user_id,
+            cfg.shelf_mode_timeout_seconds,
+            assigned_game=game,
+        )
         return RedirectResponse(url=f"/games/{game.game_id}", status_code=303)
 
     @app.get(

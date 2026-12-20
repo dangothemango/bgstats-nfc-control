@@ -372,6 +372,33 @@ class NfcRepository:
         self.table.put_item(Item=item)
         return state
 
+    def refresh_shelf_mode(
+        self,
+        user_id: str,
+        timeout_seconds: int,
+        *,
+        assigned_game: GameRecord | None = None,
+        now_epoch: int | None = None,
+    ) -> ShelfModeState | None:
+        """Extend an active Shelf Mode sliding timeout and optionally record a shelved game."""
+        now = int(time.time()) if now_epoch is None else now_epoch
+        active = self.get_shelf_mode(user_id, now_epoch=now)
+        if active is None:
+            return None
+
+        updates: dict[str, Any] = {
+            "updated_at": utc_now_iso(),
+            "expires_at": now + timeout_seconds,
+        }
+        if assigned_game is not None and assigned_game.shelf_id == active.active_shelf_id:
+            updates["assigned_count"] = active.assigned_count + 1
+            updates["assigned_game_ids"] = [*active.assigned_game_ids, assigned_game.game_id]
+            updates["assigned_game_names"] = [*active.assigned_game_names, assigned_game.name]
+            updates["last_assigned_game_id"] = assigned_game.game_id
+            updates["last_assigned_at"] = now
+
+        return self.set_shelf_mode(active.model_copy(update=updates))
+
     def clear_shelf_mode(self, user_id: str) -> None:
         self.table.delete_item(Key={"PK": f"STATE#{user_id}", "SK": "SHELF_MODE"})
 

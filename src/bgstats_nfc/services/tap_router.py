@@ -63,6 +63,7 @@ class TapRouter:
 
         if tag is None:
             self.repo.ensure_tag_provisioned(tag_id)
+            self.repo.refresh_shelf_mode(user_id, self.shelf_timeout_seconds, now_epoch=now)
             return TapResult(
                 kind="REGISTER",
                 tag_id=tag_id,
@@ -71,6 +72,7 @@ class TapRouter:
             )
 
         if tag.status == "UNREGISTERED" or tag.tag_type is None:
+            self.repo.refresh_shelf_mode(user_id, self.shelf_timeout_seconds, now_epoch=now)
             return TapResult(
                 kind="REGISTER",
                 tag_id=tag_id,
