@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import aws_cdk as cdk
+import pytest
 from aws_cdk.assertions import Match, Template
 from stacks.nfc_control_stack import NfcControlStack
 
@@ -12,8 +13,8 @@ def test_cdk_stack_synthesizes_expected_resources() -> None:
     stack = NfcControlStack(
         app,
         "TestNfcControlStack",
-        domain_name="nfc.dangorman.io",
-        hosted_zone_name="dangorman.io",
+        domain_name="nfc.example.com",
+        hosted_zone_name="example.com",
         hosted_zone_id="Z1234567890ABC",
         enable_custom_domain=True,
         ssm_prefix="/bgstats-nfc",
@@ -44,7 +45,7 @@ def test_cdk_stack_synthesizes_expected_resources() -> None:
             "Environment": {
                 "Variables": Match.object_like(
                     {
-                        "BASE_URL": "https://nfc.dangorman.io",
+                        "BASE_URL": "https://nfc.example.com",
                         "SSM_PREFIX": "/bgstats-nfc",
                         "SHELF_MODE_TIMEOUT_SECONDS": "300",
                     }
@@ -95,13 +96,41 @@ def test_cdk_stack_synthesizes_expected_resources() -> None:
     template.resource_count_is("AWS::ApiGatewayV2::Api", 1)
     template.has_resource_properties(
         "AWS::CertificateManager::Certificate",
-        {"DomainName": "nfc.dangorman.io"},
+        {"DomainName": "nfc.example.com"},
     )
     template.has_resource_properties(
         "AWS::ApiGatewayV2::DomainName",
-        {"DomainName": "nfc.dangorman.io"},
+        {"DomainName": "nfc.example.com"},
     )
     template.has_resource_properties(
         "AWS::Route53::RecordSet",
-        {"Name": "nfc.dangorman.io.", "Type": "A"},
+        {"Name": "nfc.example.com.", "Type": "A"},
     )
+
+
+def test_cdk_stack_requires_domain_when_custom_domain_enabled() -> None:
+    app = cdk.App()
+    with pytest.raises(ValueError, match="domain_name and hosted_zone_name"):
+        NfcControlStack(
+            app,
+            "TestMissingDomainStack",
+            enable_custom_domain=True,
+            allow_source_fallback=True,
+            env=cdk.Environment(account="123456789012", region="us-east-1"),
+        )
+
+
+def test_cdk_stack_without_custom_domain_synthesizes_cleanly() -> None:
+    app = cdk.App()
+    stack = NfcControlStack(
+        app,
+        "TestNoDomainStack",
+        enable_custom_domain=False,
+        allow_source_fallback=True,
+        env=cdk.Environment(account="123456789012", region="us-east-1"),
+    )
+    template = Template.from_stack(stack)
+    template.resource_count_is("AWS::ApiGatewayV2::Api", 1)
+    template.resource_count_is("AWS::CertificateManager::Certificate", 0)
+    template.resource_count_is("AWS::ApiGatewayV2::DomainName", 0)
+    template.resource_count_is("AWS::Route53::RecordSet", 0)

@@ -63,7 +63,7 @@ class Settings(BaseSettings):
 
     table_name: str = "bgstats-nfc-control"
     aws_region: str = "us-east-1"
-    base_url: str = "https://nfc.dangorman.io"
+    base_url: str = "http://localhost:8000"
     default_user_id: str = "owner"
     default_play_location: str = "Home"
     shelf_mode_timeout_seconds: int = 300

@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 cdk.out/
+cdk.context.json
 dist/
 build/
 .env

@@ -22,7 +22,7 @@ def _make_client(
 ) -> TestClient:
     settings = Settings(
         table_name="unused-in-test",
-        base_url="https://nfc.dangorman.io",
+        base_url="https://nfc.example.com",
         owner_api_token=token,
         cookie_secure=False,
     )
@@ -1658,7 +1658,7 @@ def test_admin_generate_csv_downloads_unique_tags_without_persisting(
         assert len(tag_id) == 8
         assert tag_id != "taken001"
         assert tag_id not in seen_ids
-        assert url == f"https://nfc.dangorman.io/t/{tag_id}"
+        assert url == f"https://nfc.example.com/t/{tag_id}"
         seen_ids.add(tag_id)
 
     # Generating CSV does not pre-write unregistered tags to DynamoDB

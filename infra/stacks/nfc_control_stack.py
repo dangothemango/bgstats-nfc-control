@@ -28,8 +28,8 @@ class NfcControlStack(cdk.Stack):
         scope: Construct,
         construct_id: str,
         *,
-        domain_name: str = "nfc.dangorman.io",
-        hosted_zone_name: str = "dangorman.io",
+        domain_name: str | None = None,
+        hosted_zone_name: str | None = None,
         hosted_zone_id: str | None = None,
         enable_custom_domain: bool = True,
         ssm_prefix: str = "/bgstats-nfc",
@@ -39,6 +39,11 @@ class NfcControlStack(cdk.Stack):
         **kwargs: object,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)  # type: ignore[arg-type]
+
+        if enable_custom_domain and (not domain_name or not hosted_zone_name):
+            raise ValueError(
+                "domain_name and hosted_zone_name are required when enable_custom_domain is True."
+            )
 
         resolved_code_path = self._resolve_code_path(
             code_asset_path=code_asset_path,
@@ -153,6 +158,7 @@ class NfcControlStack(cdk.Stack):
         )
 
         if enable_custom_domain:
+            assert domain_name is not None and hosted_zone_name is not None
             if hosted_zone_id:
                 zone = route53.HostedZone.from_hosted_zone_attributes(
                     self,

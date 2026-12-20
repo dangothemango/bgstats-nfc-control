@@ -17,7 +17,7 @@ from bgstats_nfc.services.twitch import TwitchClient, TwitchStreamInfo
 logger = logging.getLogger(__name__)
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
-_USER_AGENT = "DiscordBot (https://nfc.dangorman.io, 1.0)"
+_USER_AGENT = "DiscordBot (https://example.com/bgstats-nfc-control, 1.0)"
 _COLOR_PLAY_START = 0x00F0FF
 _COLOR_PLAY_LIVE = 0x9146FF
 _COLOR_PLAY_END = 0xF59E0B

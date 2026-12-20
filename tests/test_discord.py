@@ -41,11 +41,11 @@ def _mock_response(status_code: int, json_body: object | None = None) -> MagicMo
 def test_normalize_twitch_channel() -> None:
     assert normalize_twitch_channel(None) is None
     assert normalize_twitch_channel("   ") is None
-    assert normalize_twitch_channel("DanGorman") == "dangorman"
-    assert normalize_twitch_channel("@Dan_Gorman") == "dan_gorman"
-    assert normalize_twitch_channel("https://www.twitch.tv/DanGorman/") == "dangorman"
-    assert normalize_twitch_channel("twitch.tv/dangorman/videos") == "dangorman"
-    assert normalize_twitch_channel("https://example.com/dangorman") is None
+    assert normalize_twitch_channel("TabletopLive") == "tabletoplive"
+    assert normalize_twitch_channel("@Tabletop_Live") == "tabletop_live"
+    assert normalize_twitch_channel("https://www.twitch.tv/TabletopLive/") == "tabletoplive"
+    assert normalize_twitch_channel("twitch.tv/tabletoplive/videos") == "tabletoplive"
+    assert normalize_twitch_channel("https://example.com/tabletoplive") is None
     assert normalize_twitch_channel("a") is None
 
 
@@ -170,8 +170,8 @@ def test_discord_bot_posts_start_and_edits_end_in_place() -> None:
     http.patch.return_value = _mock_response(200, {"id": "msg-1001"})
     twitch = MagicMock(spec=TwitchClient)
     twitch.get_live_stream.return_value = TwitchStreamInfo(
-        channel="dangorman",
-        url="https://twitch.tv/dangorman",
+        channel="tabletoplive",
+        url="https://twitch.tv/tabletoplive",
         title="Playing Cascadia live!",
     )
 
@@ -221,7 +221,7 @@ def test_discord_bot_posts_start_and_edits_end_in_place() -> None:
     assert start_embed["color"] == _COLOR_PLAY_LIVE
     assert start_embed["url"] == "https://boardgamegeek.com/boardgame/295947"
     assert start_embed["thumbnail"] == {"url": "https://cf.geekdo-images.com/thumb-fallback.jpg"}
-    assert "https://twitch.tv/dangorman" in start_embed["description"]
+    assert "https://twitch.tv/tabletoplive" in start_embed["description"]
     assert "Playing Cascadia live!" in start_embed["description"]
     assert "Started <t:1700000000:R>" in start_embed["description"]
     start_fields = {f["name"]: f["value"] for f in start_embed["fields"]}
@@ -230,7 +230,7 @@ def test_discord_bot_posts_start_and_edits_end_in_place() -> None:
     assert "timestamp" in start_embed
     start_buttons = start_payload["components"][0]["components"]
     assert [b["label"] for b in start_buttons] == ["Watch Live on Twitch", "BoardGameGeek"]
-    assert start_buttons[0]["url"] == "https://twitch.tv/dangorman"
+    assert start_buttons[0]["url"] == "https://twitch.tv/tabletoplive"
     assert start_buttons[1]["url"] == "https://boardgamegeek.com/boardgame/295947"
 
     # Offline Twitch uses cyan accent, no live banner, and omits Twitch button

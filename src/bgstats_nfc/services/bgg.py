@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 BGG_SEARCH_URL = "https://boardgamegeek.com/xmlapi2/search"
 BGG_THING_URL = "https://boardgamegeek.com/xmlapi2/thing"
-DEFAULT_USER_AGENT = "bgstats-nfc-control/0.1 (+https://nfc.dangorman.io)"
+DEFAULT_USER_AGENT = "bgstats-nfc-control/0.1"
 _MAX_CACHE_ENTRIES = 128
 
 

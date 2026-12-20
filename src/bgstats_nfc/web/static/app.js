@@ -52,7 +52,7 @@
       if (!input) return;
       var raw = (input.value || "").trim();
       if (!raw) return;
-      // Allow pasting either a bare tag ID or a full URL like https://nfc.dangorman.io/t/abc12345
+      // Allow pasting either a bare tag ID or a full URL like https://nfc.example.com/t/abc12345
       var parts = raw.split("/t/");
       var tagId = parts.length > 1 ? parts[parts.length - 1] : raw;
       tagId = tagId.replace(/^\/+|\/+$/g, "").split(/[?#]/)[0];
