@@ -1510,6 +1510,12 @@ body.has-cover-bg .top-nav {
   accent-color: var(--success);
 }
 
+.winner-toggle:has(input:checked) {
+  border-color: var(--success);
+  background: rgba(57, 255, 136, 0.16);
+  box-shadow: 0 0 10px rgba(57, 255, 136, 0.22);
+}
+
 .rank-badge {
   display: inline-flex;
   align-items: center;
@@ -1558,6 +1564,12 @@ body.has-cover-bg .top-nav {
   border-color: #38d969;
 }
 
+[data-theme="8bit"] .winner-toggle:has(input:checked) {
+  border-color: #38d969;
+  background: #143620;
+  box-shadow: 3px 3px 0 #000000;
+}
+
 [data-theme="8bit"] .timer-display {
   background: #100c20;
   color: #ffd84d;
@@ -1598,5 +1610,11 @@ body.has-cover-bg .top-nav {
 
 [data-theme="classic"] .scorecard-row.is-leader {
   border-color: var(--success);
+  box-shadow: none;
+}
+
+[data-theme="classic"] .winner-toggle:has(input:checked) {
+  border-color: var(--success);
+  background: rgba(34, 197, 94, 0.18);
   box-shadow: none;
 }

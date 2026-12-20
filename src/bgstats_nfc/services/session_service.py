@@ -719,6 +719,7 @@ class SessionService:
         *,
         highest_wins: bool,
         no_points: bool,
+        winner_override: bool | None = None,
     ) -> list[SessionPlayer]:
         cleaned: list[SessionPlayer] = []
         for entry in entries:
@@ -752,11 +753,16 @@ class SessionService:
                     prev_score = score_val
                 ranks[idx] = current_rank
 
-            has_manual_winner = any(p.winner for p in cleaned)
+            if winner_override is True:
+                use_manual = True
+            elif winner_override is False:
+                use_manual = False
+            else:
+                use_manual = any(p.winner for p in cleaned)
             final_players: list[SessionPlayer] = []
             for idx, p in enumerate(cleaned):
                 rank_val = ranks.get(idx)
-                winner_val = p.winner if has_manual_winner else (rank_val == 1)
+                winner_val = p.winner if use_manual else (rank_val == 1)
                 final_players.append(p.model_copy(update={"rank": rank_val, "winner": winner_val}))
             return final_players
 
@@ -772,6 +778,7 @@ class SessionService:
         location: str | None = None,
         board: str = "",
         comments: str = "",
+        winner_override: bool | None = None,
     ) -> PlaySession:
         """Finalize scores, compute ranks/winners, persist play, and update stats."""
         session = self.repo.get_session(session_id)
@@ -802,6 +809,7 @@ class SessionService:
             player_entries,
             highest_wins=session.highest_wins,
             no_points=session.no_points,
+            winner_override=winner_override,
         )
 
         was_already_completed = session.status == "COMPLETED"

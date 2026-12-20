@@ -1720,3 +1720,107 @@ def test_shelf_mode_timer_resets_when_registering_or_adding_games(repo: NfcRepos
     assert after_new.expires_at >= now3 + 250
     assert after_new.assigned_count == 2
     assert after_new.assigned_game_names == ["Wingspan", "Cascadia"]
+
+
+def test_scorecard_auto_selects_winner_and_supports_manual_override(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    p1 = client.post("/api/players", json={"name": "Dan", "is_default": True}).json()["player"]
+    p2 = client.post("/api/players", json={"name": "Alex", "is_default": False}).json()["player"]
+
+    # Create a game as highest-wins, start a scorecard session, then flip the game to lowest-wins
+    r_game = client.post(
+        "/games/new",
+        data={"name": "Golf", "scoring_mode": "highest"},
+        follow_redirects=False,
+    )
+    game_id = r_game.headers["location"].split("/")[-1]
+    r_sess = client.post(
+        f"/games/{game_id}/sessions",
+        data={"player_ids": [p1["player_id"], p2["player_id"]], "action": "scorecard"},
+        follow_redirects=False,
+    )
+    sid1 = r_sess.headers["location"].split("/")[-2]
+
+    client.post(
+        f"/games/{game_id}/edit",
+        data={"name": "Golf", "scoring_mode": "lowest"},
+        follow_redirects=False,
+    )
+
+    # Scorecard syncs the edited win condition from the linked game and renders override controls
+    r_sc = client.get(f"/sessions/{sid1}/scorecard")
+    assert r_sc.status_code == 200
+    assert 'data-highest-wins="false"' in r_sc.text
+    assert "Lowest Wins" in r_sc.text
+    assert "data-winner-override-input" in r_sc.text
+    assert "data-reset-auto-winner" in r_sc.text
+
+    # winner_override=0 auto-selects lowest score (Alex: 12 beats Dan: 30)
+    r_done_auto = client.post(
+        f"/sessions/{sid1}/complete",
+        data={
+            "winner_override": "0",
+            "duration_min": "20",
+            "player_name": ["Dan", "Alex"],
+            "player_id": [p1["player_id"], p2["player_id"]],
+            "source_player_id": [p1["source_player_id"], p2["source_player_id"]],
+            "score": ["30", "12"],
+            "winner_idx": ["0"],  # stale checkbox ignored when auto-selecting
+        },
+        follow_redirects=False,
+    )
+    assert r_done_auto.status_code == 303
+    s1 = repo.get_session(sid1)
+    assert s1 is not None
+    assert {p.name: p.winner for p in s1.players} == {"Dan": False, "Alex": True}
+    assert {p.name: p.rank for p in s1.players} == {"Dan": 2, "Alex": 1}
+
+    # winner_override=1 honors manual override to non-rank-1 player
+    r_sess2 = client.post(
+        f"/games/{game_id}/sessions",
+        data={"player_ids": [p1["player_id"], p2["player_id"]], "action": "scorecard"},
+        follow_redirects=False,
+    )
+    sid2 = r_sess2.headers["location"].split("/")[-2]
+    client.post(
+        f"/sessions/{sid2}/complete",
+        data={
+            "winner_override": "1",
+            "duration_min": "25",
+            "player_name": ["Dan", "Alex"],
+            "player_id": [p1["player_id"], p2["player_id"]],
+            "source_player_id": [p1["source_player_id"], p2["source_player_id"]],
+            "score": ["30", "12"],
+            "winner_idx": ["0"],  # Dan wins via manual override despite higher score
+        },
+        follow_redirects=False,
+    )
+    s2 = repo.get_session(sid2)
+    assert s2 is not None
+    assert {p.name: p.winner for p in s2.players} == {"Dan": True, "Alex": False}
+    assert {p.name: p.rank for p in s2.players} == {"Dan": 2, "Alex": 1}
+
+    # winner_override=1 with no checkboxes checked honors explicit no-winner
+    r_sess3 = client.post(
+        f"/games/{game_id}/sessions",
+        data={"player_ids": [p1["player_id"], p2["player_id"]], "action": "scorecard"},
+        follow_redirects=False,
+    )
+    sid3 = r_sess3.headers["location"].split("/")[-2]
+    client.post(
+        f"/sessions/{sid3}/complete",
+        data={
+            "winner_override": "1",
+            "duration_min": "15",
+            "player_name": ["Dan", "Alex"],
+            "player_id": [p1["player_id"], p2["player_id"]],
+            "source_player_id": [p1["source_player_id"], p2["source_player_id"]],
+            "score": ["30", "12"],
+        },
+        follow_redirects=False,
+    )
+    s3 = repo.get_session(sid3)
+    assert s3 is not None
+    assert {p.name: p.winner for p in s3.players} == {"Dan": False, "Alex": False}

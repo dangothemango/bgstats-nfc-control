@@ -61,6 +61,7 @@
   data-highest-wins="{{ 'true' if session.highest_wins else 'false' }}"
   data-no-points="{{ 'true' if session.no_points else 'false' }}"
 >
+  <input type="hidden" name="winner_override" value="0" data-winner-override-input>
   <section class="card">
     <div class="row">
       <div>
@@ -79,6 +80,12 @@
       <h2 style="margin: 0;">Players &amp; Scores</h2>
       <button type="button" class="btn btn-secondary btn-sm" data-add-scorecard-row style="flex: 0 0 auto;">+ Add Row</button>
     </div>
+    {% if not session.no_points %}
+    <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 10px;">
+      <span class="small muted" data-winner-mode-status>Winner auto-selected ({% if session.highest_wins %}Highest{% else %}Lowest{% endif %} score wins)</span>
+      <button type="button" class="btn btn-secondary btn-sm" data-reset-auto-winner hidden style="flex: 0 0 auto;">Reset to Auto</button>
+    </div>
+    {% endif %}
 
     <div class="stack" data-scorecard-rows>
       {% if session.players %}

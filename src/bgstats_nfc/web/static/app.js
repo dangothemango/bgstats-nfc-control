@@ -779,26 +779,58 @@
   if (scorecardForm) {
     var highestWins = scorecardForm.getAttribute("data-highest-wins") !== "false";
     var noPoints = scorecardForm.getAttribute("data-no-points") === "true";
+    var overrideInput = scorecardForm.querySelector("[data-winner-override-input]");
+    var modeStatusEl = scorecardForm.querySelector("[data-winner-mode-status]");
+    var resetAutoBtn = scorecardForm.querySelector("[data-reset-auto-winner]");
     var manualWinnerOverride = false;
+
+    var syncManualHighlights = function () {
+      scorecardForm.querySelectorAll("[data-scorecard-row]").forEach(function (row) {
+        var cb = row.querySelector("[data-winner-checkbox]");
+        row.classList.toggle("is-leader", Boolean(cb && cb.checked));
+      });
+    };
+
+    var syncOverrideUi = function () {
+      if (overrideInput) {
+        overrideInput.value = manualWinnerOverride ? "1" : "0";
+      }
+      if (modeStatusEl) {
+        modeStatusEl.textContent = manualWinnerOverride
+          ? "Manual winner override"
+          : "Winner auto-selected (" +
+            (highestWins ? "Highest" : "Lowest") +
+            " score wins)";
+      }
+      if (resetAutoBtn) {
+        resetAutoBtn.hidden = !manualWinnerOverride;
+      }
+    };
 
     var refreshLeaders = function () {
       var rows = Array.prototype.slice.call(
         scorecardForm.querySelectorAll("[data-scorecard-row]")
       );
-      if (noPoints || manualWinnerOverride) return;
+      if (noPoints || manualWinnerOverride) {
+        syncManualHighlights();
+        return;
+      }
 
       var parsed = [];
       rows.forEach(function (row, idx) {
         var scoreEl = row.querySelector("[data-score-input]");
         var raw = scoreEl ? (scoreEl.value || "").trim() : "";
-        if (raw !== "" && !isNaN(Number(raw))) {
-          parsed.push({ idx: idx, score: Number(raw) });
+        var num = Number(raw);
+        if (raw !== "" && isFinite(num)) {
+          parsed.push({ idx: idx, score: num });
         }
       });
 
       if (parsed.length === 0) {
         rows.forEach(function (row) {
+          var cb = row.querySelector("[data-winner-checkbox]");
           row.classList.remove("is-leader");
+          if (cb) cb.checked = false;
         });
         return;
       }
@@ -814,7 +846,8 @@
         var scoreEl = row.querySelector("[data-score-input]");
         var cb = row.querySelector("[data-winner-checkbox]");
         var raw = scoreEl ? (scoreEl.value || "").trim() : "";
-        var isLeader = raw !== "" && !isNaN(Number(raw)) && Number(raw) === bestScore;
+        var num = Number(raw);
+        var isLeader = raw !== "" && isFinite(num) && num === bestScore;
         row.classList.toggle("is-leader", isLeader);
         if (cb) cb.checked = isLeader;
       });
@@ -823,6 +856,10 @@
     scorecardForm.addEventListener("change", function (evt) {
       if (evt.target && evt.target.matches("[data-winner-checkbox]")) {
         manualWinnerOverride = true;
+        syncManualHighlights();
+        syncOverrideUi();
+      } else if (evt.target && evt.target.matches("[data-score-input]")) {
+        refreshLeaders();
       }
     });
     scorecardForm.addEventListener("input", function (evt) {
@@ -830,6 +867,13 @@
         refreshLeaders();
       }
     });
+    if (resetAutoBtn) {
+      resetAutoBtn.addEventListener("click", function () {
+        manualWinnerOverride = false;
+        syncOverrideUi();
+        refreshLeaders();
+      });
+    }
 
     var addRowBtn = scorecardForm.querySelector("[data-add-scorecard-row]");
     var rowsContainer = scorecardForm.querySelector("[data-scorecard-rows]");
@@ -928,6 +972,7 @@
       });
     }
 
+    syncOverrideUi();
     refreshLeaders();
   }
 

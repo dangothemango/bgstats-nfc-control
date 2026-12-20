@@ -1347,6 +1347,21 @@ def create_app(
         if session.status == "CANCELLED":
             return RedirectResponse(url="/plays", status_code=303)
 
+        if session.game_id:
+            linked_game = active_repo.get_game(session.game_id)
+            if linked_game is not None and (
+                linked_game.highest_wins != session.highest_wins
+                or linked_game.no_points != session.no_points
+            ):
+                session = active_repo.put_session(
+                    session.model_copy(
+                        update={
+                            "highest_wins": linked_game.highest_wins,
+                            "no_points": linked_game.no_points,
+                        }
+                    )
+                )
+
         svc = _sessions()
         now_epoch = int(time.time())
         if session.duration_min is not None:
@@ -1420,6 +1435,12 @@ def create_app(
         location = _parse_optional_str(str(form.get("location") or ""))
         board = str(form.get("board") or "")
         comments = str(form.get("comments") or "")
+        raw_override = form.get("winner_override")
+        winner_override: bool | None = (
+            None
+            if raw_override is None
+            else str(raw_override).strip().lower() in {"1", "true", "yes"}
+        )
 
         try:
             completed = _sessions().complete_session(
@@ -1430,6 +1451,7 @@ def create_app(
                 location=location,
                 board=board,
                 comments=comments,
+                winner_override=winner_override,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
