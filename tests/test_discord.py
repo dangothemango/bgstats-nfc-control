@@ -331,6 +331,50 @@ def test_discord_bot_end_fallbacks_and_errors() -> None:
     http.post.assert_not_called()
 
 
+def test_discord_bot_delete_play_message(repo: NfcRepository) -> None:
+    http = MagicMock(spec=requests.Session)
+    http.delete.side_effect = [
+        _mock_response(204, None),
+        _mock_response(404, {"message": "Unknown Message"}),
+        _mock_response(500, {"message": "error"}),
+    ]
+    notifier = DiscordNotifier(
+        bot_token_provider=lambda: "bot-tok",
+        channel_id_provider=lambda: "chan-1",
+        session=http,
+    )
+    session = PlaySession(
+        session_id="s-del",
+        game_name="Cascadia",
+        source_game_id="src-del",
+        discord_message_id="msg-del-1",
+    )
+    assert notifier.delete_play_message(session) is True
+    assert (
+        http.delete.call_args_list[0].args[0]
+        == f"{DISCORD_API_BASE}/channels/chan-1/messages/msg-del-1"
+    )
+    assert notifier.delete_play_message(session) is True
+    assert notifier.delete_play_message(session) is False
+    assert (
+        notifier.delete_play_message(session.model_copy(update={"discord_message_id": None}))
+        is False
+    )
+
+    # SessionService.delete_session invokes notifier.delete_play_message best-effort
+    mock_notifier = MagicMock(spec=DiscordNotifier)
+    mock_notifier.notify_play_ended.return_value = "msg-del-2"
+    mock_notifier.delete_play_message.side_effect = RuntimeError("discord unavailable")
+    svc = SessionService(repo, notifier=mock_notifier)
+    s = svc.create_adhoc_session("owner", game_name="Azul", mode="scorecard")
+    done = svc.complete_session(s.session_id, "owner", player_entries=[], duration_min=20)
+    assert done.discord_message_id == "msg-del-2"
+    deleted = svc.delete_session(done.session_id, "owner")
+    assert deleted is not None
+    assert repo.get_session(done.session_id) is None
+    mock_notifier.delete_play_message.assert_called_once()
+
+
 def test_session_service_discord_lifecycle_and_idempotency(repo: NfcRepository) -> None:
     now = 1_700_000_000
     notifier = MagicMock(spec=DiscordNotifier)

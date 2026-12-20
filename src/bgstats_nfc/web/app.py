@@ -1075,13 +1075,17 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/plays", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
-    def plays_history_page(request: Request) -> HTMLResponse:
+    def plays_history_page(
+        request: Request,
+        notice: str | None = Query(default=None),
+    ) -> HTMLResponse:
         completed = active_repo.list_sessions(status="COMPLETED", limit=50)
         return _render(
             request,
             "plays.html",
             title="Play History",
             plays=completed,
+            notice=_parse_optional_str(notice),
         )
 
     @app.get("/plays/new", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
@@ -1276,6 +1280,19 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/sessions/{session_id}/delete", dependencies=[Depends(require_owner)])
+    def session_delete_submit(
+        session_id: str,
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        deleted = _sessions().delete_session(session_id, cfg.default_user_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        target = next if (next and is_safe_redirect(next)) else "/plays"
+        sep = "&" if "?" in target else "?"
+        msg = f"Removed play: {deleted.game_name}."
+        return RedirectResponse(url=f"{target}{sep}{urlencode({'notice': msg})}", status_code=303)
 
     @app.post("/sessions/{session_id}/players", dependencies=[Depends(require_owner)])
     async def session_set_players_submit(request: Request, session_id: str) -> RedirectResponse:

@@ -366,3 +366,26 @@ class DiscordNotifier:
                 return None
 
         return self._create_message(bot_token, channel_id, payload)
+
+    def delete_play_message(self, session: PlaySession) -> bool:
+        """Best-effort delete of the Discord bot message linked to a play session."""
+        if not session.discord_message_id:
+            return False
+        creds = self._resolve_credentials()
+        if creds is None:
+            return False
+        bot_token, channel_id = creds
+        url = f"{DISCORD_API_BASE}/channels/{channel_id}/messages/{session.discord_message_id}"
+        try:
+            resp = self._session.delete(
+                url,
+                headers=self._headers(bot_token),
+                timeout=self._timeout,
+            )
+            if 200 <= resp.status_code < 300 or resp.status_code == 404:
+                return True
+            logger.warning("Discord delete message failed with HTTP %s", resp.status_code)
+            return False
+        except requests.RequestException as exc:
+            logger.warning("Discord delete message error: %s", type(exc).__name__)
+            return False

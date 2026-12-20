@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Notice:</strong> {{ notice }}
+</section>
+{% endif %}
+
 <section class="card">
   <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
     <h1 style="margin: 0;">Play History</h1>
@@ -26,7 +32,17 @@
         {% if p.bgstats_pushed_at %}
         <span class="pill pill-success">BG Stats</span>
         {% endif %}
-        <a href="/sessions/{{ p.session_id }}/done" class="btn btn-secondary btn-sm">Open</a>
+        <div class="row" style="flex: 0 0 auto; gap: 6px;">
+          <a href="/sessions/{{ p.session_id }}/done" class="btn btn-secondary btn-sm">Open</a>
+          <form
+            method="post"
+            action="/sessions/{{ p.session_id }}/delete"
+            data-confirm="Remove this play of {{ p.game_name }}? This will also update play counts."
+          >
+            <input type="hidden" name="next" value="/plays">
+            <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+          </form>
+        </div>
       </div>
     </div>
     {% endfor %}

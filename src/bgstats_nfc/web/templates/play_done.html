@@ -87,4 +87,20 @@
   </div>
 </section>
 
+<section class="card">
+  <details>
+    <summary>Remove Play</summary>
+    <form
+      method="post"
+      action="/sessions/{{ session.session_id }}/delete"
+      class="stack"
+      style="margin-top: 12px;"
+      data-confirm="Remove this play of {{ session.game_name }}? This will also update play counts."
+    >
+      <input type="hidden" name="next" value="/plays">
+      <button type="submit" class="btn btn-danger btn-block btn-sm">Remove Play</button>
+    </form>
+  </details>
+</section>
+
 {% endblock %}

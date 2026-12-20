@@ -1824,3 +1824,72 @@ def test_scorecard_auto_selects_winner_and_supports_manual_override(repo: NfcRep
     s3 = repo.get_session(sid3)
     assert s3 is not None
     assert {p.name: p.winner for p in s3.players} == {"Dan": False, "Alex": False}
+
+
+def test_remove_play_updates_stats_and_history(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.post("/sessions/s1/delete").status_code == 401
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+    assert client.post("/sessions/nonexistent/delete").status_code == 404
+
+    p1 = client.post("/api/players", json={"name": "Dan", "is_default": True}).json()["player"]
+    r_game = client.post("/games/new", data={"name": "Wingspan"}, follow_redirects=False)
+    game_id = r_game.headers["location"].split("/")[-1]
+
+    def _log_play(score: str) -> str:
+        r_s = client.post(
+            f"/games/{game_id}/sessions",
+            data={"player_ids": [p1["player_id"]], "action": "scorecard"},
+            follow_redirects=False,
+        )
+        sid = r_s.headers["location"].split("/")[-2]
+        assert (
+            client.post(
+                f"/sessions/{sid}/complete",
+                data={
+                    "winner_override": "0",
+                    "duration_min": "40",
+                    "player_name": ["Dan"],
+                    "player_id": [p1["player_id"]],
+                    "source_player_id": [p1["source_player_id"]],
+                    "score": [score],
+                },
+                follow_redirects=False,
+            ).status_code
+            == 303
+        )
+        return sid
+
+    sid1 = _log_play("75")
+    sid2 = _log_play("92")
+
+    assert repo.get_game(game_id).play_count == 2  # type: ignore[union-attr]
+    assert repo.get_player(p1["player_id"]).play_count == 2  # type: ignore[union-attr]
+    first_completed_at = repo.get_session(sid1).completed_at  # type: ignore[union-attr]
+
+    # /plays and /sessions/{sid}/done expose Remove forms
+    assert f'action="/sessions/{sid2}/delete"' in client.get("/plays").text
+    assert f'action="/sessions/{sid2}/delete"' in client.get(f"/sessions/{sid2}/done").text
+
+    # Remove second play -> stats decrement to 1 and last_played_at reverts to first play
+    r_del2 = client.post(
+        f"/sessions/{sid2}/delete",
+        data={"next": "/plays"},
+        follow_redirects=False,
+    )
+    assert r_del2.status_code == 303
+    assert r_del2.headers["location"].startswith("/plays?notice=")
+    assert repo.get_session(sid2) is None
+    assert client.get(f"/sessions/{sid2}/done").status_code == 404
+    assert repo.get_game(game_id).play_count == 1  # type: ignore[union-attr]
+    assert repo.get_game(game_id).last_played_at == first_completed_at  # type: ignore[union-attr]
+    assert repo.get_player(p1["player_id"]).play_count == 1  # type: ignore[union-attr]
+    assert repo.get_player(p1["player_id"]).last_played_at == first_completed_at  # type: ignore[union-attr]
+
+    # Remove remaining play -> stats return to 0 / None and /plays is empty
+    assert client.post(f"/sessions/{sid1}/delete", follow_redirects=False).status_code == 303
+    assert repo.get_game(game_id).play_count == 0  # type: ignore[union-attr]
+    assert repo.get_game(game_id).last_played_at is None  # type: ignore[union-attr]
+    assert repo.get_player(p1["player_id"]).play_count == 0  # type: ignore[union-attr]
+    assert repo.get_player(p1["player_id"]).last_played_at is None  # type: ignore[union-attr]
+    assert "No completed plays logged yet." in client.get("/plays").text

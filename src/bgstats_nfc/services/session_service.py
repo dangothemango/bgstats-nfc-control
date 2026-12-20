@@ -600,6 +600,65 @@ class SessionService:
             self.repo.clear_active_session_id(user_id)
         return updated
 
+    def delete_session(self, session_id: str, user_id: str) -> PlaySession | None:
+        """Delete a play session, recalculate affected stats, and delete its Discord message."""
+        deleted = self.repo.delete_session(session_id)
+        if deleted is None:
+            return None
+
+        if self.repo.get_active_session_id(user_id) == session_id:
+            self.repo.clear_active_session_id(user_id)
+
+        if deleted.status == "COMPLETED":
+            remaining = self.repo.list_sessions(status="COMPLETED")
+            if deleted.game_id:
+                game = self.repo.get_game(deleted.game_id)
+                if game is not None:
+                    game_plays = [s for s in remaining if s.game_id == game.game_id]
+                    last_played = max(
+                        (s.completed_at or s.created_at for s in game_plays),
+                        default=None,
+                    )
+                    new_count = max(len(game_plays), max(0, game.play_count - 1))
+                    self.repo.put_game(
+                        game.model_copy(
+                            update={
+                                "play_count": new_count,
+                                "last_played_at": last_played,
+                            }
+                        )
+                    )
+
+            seen_player_ids = {p.player_id for p in deleted.players if p.player_id}
+            for pid in seen_player_ids:
+                player = self.repo.get_player(pid)
+                if player is None:
+                    continue
+                player_plays = [
+                    s for s in remaining if any(p.player_id == pid for p in s.players)
+                ]
+                last_played = max(
+                    (s.completed_at or s.created_at for s in player_plays),
+                    default=None,
+                )
+                new_count = max(len(player_plays), max(0, player.play_count - 1))
+                self.repo.put_player(
+                    player.model_copy(
+                        update={
+                            "play_count": new_count,
+                            "last_played_at": last_played,
+                        }
+                    )
+                )
+
+        if self.notifier is not None and deleted.discord_message_id:
+            try:
+                self.notifier.delete_play_message(deleted)
+            except Exception as exc:
+                logger.warning("Play delete Discord cleanup failed: %s", type(exc).__name__)
+
+        return deleted
+
     # ------------------------------------------------------------------
     # In-Session Player Adjustments
     # ------------------------------------------------------------------

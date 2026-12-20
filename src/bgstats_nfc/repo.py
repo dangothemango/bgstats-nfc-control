@@ -543,6 +543,14 @@ class NfcRepository:
         self.table.put_item(Item=item)
         return stored
 
+    def delete_session(self, session_id: str) -> PlaySession | None:
+        """Delete a play session record by ID and return the prior record if it existed."""
+        existing = self.get_session(session_id)
+        if existing is None:
+            return None
+        self.table.delete_item(Key={"PK": f"SESSION#{session_id}", "SK": "META"})
+        return existing
+
     def list_sessions(
         self,
         status: SessionStatus | None = None,
