@@ -6,6 +6,11 @@
   <strong>Google Sheets Sync:</strong> {{ sync_status }}
 </section>
 {% endif %}
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Notice:</strong> {{ notice }}
+</section>
+{% endif %}
 
 <section class="card">
   <h1>New NFC Tag URL</h1>
@@ -26,6 +31,25 @@
       >Open Tag</a>
     </div>
   </div>
+
+  <hr style="border: 0; border-top: 1px solid var(--border); margin: 16px 0;">
+  <h2 style="margin-top: 0;">Generate Batch CSV</h2>
+  <p class="small muted">Generate multiple unique tag URLs straight into a CSV file for batch writing.</p>
+  <form method="post" action="/admin/provision/generate.csv" class="row" style="gap: 8px;">
+    <input
+      id="csv-tag-count"
+      name="count"
+      type="number"
+      min="1"
+      max="500"
+      value="25"
+      inputmode="numeric"
+      aria-label="Number of tags to generate"
+      required
+      style="flex: 0 0 110px;"
+    >
+    <button type="submit" class="btn btn-secondary" style="flex: 1 1 auto;">Generate CSV</button>
+  </form>
 </section>
 
 <section class="card">
@@ -41,10 +65,12 @@
 </section>
 
 <section class="card">
-  <h2>Recent Tags</h2>
+  <h2>Stored Tags ({{ tag_items | length }})</h2>
   {% if tag_items %}
     {% for item in tag_items %}
-    <div class="list-item">
+    {% set is_start_timer = item.tag.status == "REGISTERED" and item.tag.tag_type == "ACTION" and item.tag.action_type == "START_TIMER" %}
+    <div class="list-item"{% if is_start_timer %} style="flex-direction: column; align-items: stretch;"{% endif %}>
+      {% if is_start_timer %}<div class="row" style="justify-content: space-between; align-items: center;">{% endif %}
       <div>
         {% if item.entity_name %}
         <div class="list-title">
@@ -62,7 +88,44 @@
           {{ item.tag.status }}{% if item.tag.tag_type %} ({{ item.tag.tag_type }}){% endif %}
         </div>
       </div>
-      <a href="/t/{{ item.tag.tag_id }}" class="btn btn-secondary btn-sm">Tap</a>
+      <div class="row" style="flex: 0 0 auto; gap: 6px;">
+        <a href="/t/{{ item.tag.tag_id }}" class="btn btn-secondary btn-sm">Tap</a>
+        <form
+          method="post"
+          action="/tags/{{ item.tag.tag_id }}/delete"
+          {% if item.tag.status == "REGISTERED" and item.tag.tag_type == "GAME" %}
+          data-confirm="Unregister tag {{ item.tag.tag_id }}?{% if item.entity_name %} {{ item.entity_name }} stays in your library without a tag.{% endif %}"
+          {% elif item.tag.status == "REGISTERED" and item.tag.tag_type == "SHELF" %}
+          data-confirm="Unregister tag {{ item.tag.tag_id }}?{% if item.entity_name %} Shelf {{ item.entity_name }} stays in your library without a tag.{% endif %}"
+          {% elif item.tag.status == "REGISTERED" %}
+          data-confirm="Unregister table action tag {{ item.tag.tag_id }}? Next tap will let you re-register it."
+          {% else %}
+          data-confirm="Remove unregistered tag {{ item.tag.tag_id }}?"
+          {% endif %}
+        >
+          <input type="hidden" name="next" value="/admin/provision">
+          <button type="submit" class="btn btn-danger btn-sm">{% if item.tag.status == "REGISTERED" %}Unregister{% else %}Remove{% endif %}</button>
+        </form>
+      </div>
+      {% if is_start_timer %}
+      </div>
+      <details style="margin-top: 6px;">
+        <summary>{% if item.tag.location %}Edit Location ({{ item.tag.location }}){% else %}Set Play Location{% endif %}</summary>
+        <form method="post" action="/tags/{{ item.tag.tag_id }}/location" class="row" style="margin-top: 8px; gap: 6px;">
+          <input type="hidden" name="next" value="/admin/provision">
+          <input
+            type="text"
+            name="location"
+            value="{{ item.tag.location or '' }}"
+            placeholder="e.g. Game Room, Dining Table"
+            autocomplete="off"
+            aria-label="Play location for tag {{ item.tag.tag_id }}"
+            style="flex: 1 1 auto;"
+          >
+          <button type="submit" class="btn btn-primary btn-sm" style="flex: 0 0 auto;">Save</button>
+        </form>
+      </details>
+      {% endif %}
     </div>
     {% endfor %}
   {% else %}

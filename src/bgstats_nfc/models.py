@@ -38,6 +38,7 @@ class TagRecord(BaseModel):
     tag_type: TagType | None = None
     entity_id: str | None = None
     action_type: ActionType | None = None
+    location: str | None = None
     batch_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -148,6 +149,9 @@ class PlaySession(BaseModel):
     play_date: str | None = None
     completed_at: str | None = None
     bgstats_pushed_at: str | None = None
+    discord_message_id: str | None = None
+    discord_start_posted_at: str | None = None
+    discord_end_posted_at: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Notice:</strong> {{ notice }}
+</section>
+{% endif %}
+
 <section class="card">
   <div class="pill-row">
     <span class="pill pill-accent">Shelf</span>
@@ -41,6 +47,33 @@
   {% else %}
     <p class="small muted">No games assigned to this shelf yet. Enter Shelf Mode and tap game tags to assign them here.</p>
   {% endif %}
+</section>
+
+<section class="card">
+  <details>
+    <summary>{% if shelf.tag_id %}Remove Shelf / Unlink Tag{% else %}Remove Shelf{% endif %}</summary>
+    <div class="stack" style="margin-top: 12px;">
+      {% if shelf.tag_id %}
+      <form
+        method="post"
+        action="/tags/{{ shelf.tag_id }}/delete"
+        class="stack"
+        data-confirm="Unlink NFC tag {{ shelf.tag_id }} from shelf {{ shelf.name }}? The shelf stays in your library and the tag can be re-registered on next tap."
+      >
+        <input type="hidden" name="next" value="/view/shelf/{{ shelf.shelf_id }}">
+        <button type="submit" class="btn btn-secondary btn-block">Unlink NFC Tag ({{ shelf.tag_id }})</button>
+      </form>
+      {% endif %}
+      <form
+        method="post"
+        action="/shelves/{{ shelf.shelf_id }}/delete"
+        class="stack"
+        data-confirm="Remove shelf {{ shelf.name }}{% if shelf.tag_id %} and unregister tag {{ shelf.tag_id }}{% endif %}? Games on this shelf will become unassigned."
+      >
+        <button type="submit" class="btn btn-danger btn-block">Remove Shelf</button>
+      </form>
+    </div>
+  </details>
 </section>
 
 {% endblock %}

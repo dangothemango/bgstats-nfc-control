@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import time
 from pathlib import Path
@@ -20,10 +21,12 @@ from bgstats_nfc.models import ActionType, GameRecord, PlaySession, SessionPlaye
 from bgstats_nfc.repo import NfcRepository
 from bgstats_nfc.services.bgg import BggClient, BggSearchResult
 from bgstats_nfc.services.bgstats import build_add_play_url, build_bgg_game_url
+from bgstats_nfc.services.discord import DiscordNotifier
 from bgstats_nfc.services.registration import RegistrationService
 from bgstats_nfc.services.session_service import SessionService, SessionStartMode
 from bgstats_nfc.services.sheets_sync import SheetsSyncService
 from bgstats_nfc.services.tap_router import TapRouter
+from bgstats_nfc.services.twitch import TwitchClient
 from bgstats_nfc.web.auth import (
     COOKIE_NAME,
     DEFAULT_COOKIE_TTL_SECONDS,
@@ -37,6 +40,28 @@ from bgstats_nfc.web.auth import (
 _WEB_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
+
+
+def _static_asset_version(filename: str) -> str:
+    """Return a short content hash for cache-busting static asset URLs."""
+    asset_path = _STATIC_DIR / filename
+    try:
+        return hashlib.sha256(asset_path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "1"
+
+
+class _VersionedStaticFiles(StaticFiles):
+    """Serve static assets with immutable caching when ?v= is present, else no-cache."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        query_string = scope.get("query_string", b"")
+        if b"v=" in query_string:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
 THEME_COOKIE_NAME = "bgstats_nfc_theme"
 DEFAULT_THEME = "cyberpunk"
@@ -104,6 +129,12 @@ class SessionCompleteRequest(BaseModel):
     comments: str = ""
 
 
+class SessionPlayersUpdateRequest(BaseModel):
+    player_ids: list[str] = Field(default_factory=list)
+    keep_guest_source_ids: list[str] | None = None
+    inline_player_name: str | None = None
+
+
 def _parse_optional_int(raw: str | None, field_name: str) -> int | None:
     if raw is None:
         return None
@@ -154,12 +185,31 @@ def _parse_optional_str(raw: str | None) -> str | None:
     return stripped or None
 
 
+def _parse_scoring_flags(
+    scoring_mode: str | None,
+    highest_wins: str | None,
+    no_points: str | None,
+) -> tuple[bool, bool]:
+    """Resolve (highest_wins, no_points) from radio scoring_mode or legacy checkboxes."""
+    if scoring_mode is not None:
+        mode = scoring_mode.strip().lower()
+        if mode == "highest":
+            return (True, False)
+        if mode == "lowest":
+            return (False, False)
+        if mode == "no_points":
+            return (False, True)
+        raise HTTPException(status_code=400, detail=f"Invalid scoring mode: {scoring_mode}")
+    return (highest_wins is not None, no_points is not None)
+
+
 def create_app(
     settings: Settings | None = None,
     repo: NfcRepository | None = None,
     sheets_sync: SheetsSyncService | None = None,
     secret_resolver: SecretResolver | None = None,
     bgg_client: BggClient | None = None,
+    discord_notifier: DiscordNotifier | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app with injectable repo and sheets service."""
     cfg = settings or Settings()
@@ -173,6 +223,17 @@ def create_app(
     active_bgg = bgg_client or BggClient(
         token_provider=lambda: cfg.get_bgg_api_token(resolver),
     )
+    active_twitch = TwitchClient(
+        channel_provider=lambda: cfg.get_twitch_channel(resolver),
+        client_id_provider=lambda: cfg.get_twitch_client_id(resolver),
+        client_secret_provider=lambda: cfg.get_twitch_client_secret(resolver),
+    )
+    active_discord = discord_notifier or DiscordNotifier(
+        bot_token_provider=lambda: cfg.get_discord_bot_token(resolver),
+        channel_id_provider=lambda: cfg.get_discord_channel_id(resolver),
+        twitch_client=active_twitch,
+        bgg_client=active_bgg,
+    )
 
     app = FastAPI(title="BG Stats NFC Control", version="0.2.0")
     app.state.settings = cfg
@@ -180,11 +241,20 @@ def create_app(
     app.state.sheets_sync = active_sheets
     app.state.resolver = resolver
     app.state.bgg_client = active_bgg
+    app.state.discord_notifier = active_discord
 
-    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+    style_version = _static_asset_version("style.css")
+    script_version = _static_asset_version("app.js")
+    app.mount("/static", _VersionedStaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(
         directory=str(_TEMPLATES_DIR),
-        context_processors=[lambda req: {"theme": _current_theme(req)}],
+        context_processors=[
+            lambda req: {
+                "theme": _current_theme(req),
+                "style_version": style_version,
+                "script_version": script_version,
+            }
+        ],
     )
 
     def require_owner(request: Request) -> None:
@@ -208,7 +278,7 @@ def create_app(
         )
 
     def _sessions() -> SessionService:
-        return SessionService(repo=active_repo)
+        return SessionService(repo=active_repo, notifier=active_discord)
 
     def _router() -> TapRouter:
         return TapRouter(
@@ -249,7 +319,7 @@ def create_app(
         )
 
     def _ensure_game_artwork(game: GameRecord) -> GameRecord:
-        if not game.bgg_id or game.image_url:
+        if not game.bgg_id or (game.image_url and game.thumbnail_url):
             return game
         artwork = active_bgg.get_game_artwork(game.bgg_id)
         if artwork is None or not (artwork.image_url or artwork.thumbnail_url):
@@ -332,6 +402,7 @@ def create_app(
         request: Request,
         shelf: str | None = Query(default=None),
         q: str | None = Query(default=None),
+        notice: str | None = Query(default=None),
     ) -> HTMLResponse:
         shelves = active_repo.list_shelves()
         games = active_repo.list_games()
@@ -361,6 +432,7 @@ def create_app(
             all_games_count=len(games),
             selected_shelf=selected_shelf,
             search_query=search_query or "",
+            notice=_parse_optional_str(notice),
         )
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
@@ -563,17 +635,25 @@ def create_app(
         bgg_id: str | None = Form(default=None),
         shelf_id: str | None = Form(default=None),
         existing_game_id: str | None = Form(default=None),
+        scoring_mode: str | None = Form(default=None),
         highest_wins: str | None = Form(default=None),
         no_points: str | None = Form(default=None),
         form_fields_present: str | None = Form(default=None),
     ) -> RedirectResponse:
         parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
+        resolved_highest, resolved_no_points = _parse_scoring_flags(
+            scoring_mode,
+            highest_wins,
+            no_points,
+        )
         kwargs: dict[str, Any] = {
             "name": name,
             "existing_game_id": _parse_optional_str(existing_game_id),
-            "highest_wins": highest_wins is not None,
-            "no_points": no_points is not None,
-            "update_scoring_flags": form_fields_present is not None,
+            "highest_wins": resolved_highest,
+            "no_points": resolved_no_points,
+            "update_scoring_flags": (
+                form_fields_present is not None or scoring_mode is not None
+            ),
         }
         if bgg_id is not None:
             kwargs["bgg_id"] = parsed_bgg_id
@@ -609,12 +689,20 @@ def create_app(
     def register_action_submit(
         tag_id: str,
         action_type: Annotated[ActionType, Form()],
+        location: str | None = Form(default=None),
     ) -> RedirectResponse:
         try:
-            record = _registration().register_action_tag(tag_id, action_type=action_type)
+            record = _registration().register_action_tag(
+                tag_id,
+                action_type=action_type,
+                location=_parse_optional_str(location),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return RedirectResponse(url=f"/view/action/{record.action_type}", status_code=303)
+        target = f"/view/action/{record.action_type}"
+        if record.location:
+            target = f"{target}?{urlencode({'location': record.location})}"
+        return RedirectResponse(url=target, status_code=303)
 
     @app.get(
         "/view/shelf-mode/{shelf_id}",
@@ -681,7 +769,11 @@ def create_app(
         response_class=HTMLResponse,
         dependencies=[Depends(require_owner)],
     )
-    def view_shelf(request: Request, shelf_id: str) -> HTMLResponse:
+    def view_shelf(
+        request: Request,
+        shelf_id: str,
+        notice: str | None = Query(default=None),
+    ) -> HTMLResponse:
         shelf = active_repo.get_shelf(shelf_id)
         if shelf is None:
             raise HTTPException(status_code=404, detail="Shelf not found")
@@ -692,19 +784,33 @@ def create_app(
             title=f"Shelf: {shelf.name}",
             shelf=shelf,
             games=games,
+            notice=_parse_optional_str(notice),
         )
+
+    @app.post("/shelves/{shelf_id}/delete", dependencies=[Depends(require_owner)])
+    def delete_shelf_submit(shelf_id: str) -> RedirectResponse:
+        deleted = _registration().delete_shelf(shelf_id, user_id=cfg.default_user_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Shelf not found")
+        query = urlencode({"notice": f"Removed shelf: {deleted.name}."})
+        return RedirectResponse(url=f"/?{query}", status_code=303)
 
     @app.get(
         "/view/action/{action_type}",
         response_class=HTMLResponse,
         dependencies=[Depends(require_owner)],
     )
-    def view_action(request: Request, action_type: str) -> HTMLResponse:
+    def view_action(
+        request: Request,
+        action_type: str,
+        location: str | None = Query(default=None),
+    ) -> HTMLResponse:
         return _render(
             request,
             "action.html",
             title=f"Table Action: {action_type}",
             action_type=action_type,
+            location=_parse_optional_str(location),
         )
 
     # ------------------------------------------------------------------
@@ -729,17 +835,23 @@ def create_app(
         name: str = Form(default=""),
         bgg_id: str | None = Form(default=None),
         shelf_id: str | None = Form(default=None),
+        scoring_mode: str | None = Form(default=None),
         highest_wins: str | None = Form(default=None),
         no_points: str | None = Form(default=None),
     ) -> RedirectResponse:
         parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
+        resolved_highest, resolved_no_points = _parse_scoring_flags(
+            scoring_mode,
+            highest_wins,
+            no_points,
+        )
         try:
             game = _registration().create_game(
                 name=name,
                 bgg_id=parsed_bgg_id,
                 shelf_id=_parse_optional_str(shelf_id),
-                highest_wins=highest_wins is not None,
-                no_points=no_points is not None,
+                highest_wins=resolved_highest,
+                no_points=resolved_no_points,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -750,7 +862,11 @@ def create_app(
         response_class=HTMLResponse,
         dependencies=[Depends(require_owner)],
     )
-    def game_landing(request: Request, game_id: str) -> HTMLResponse:
+    def game_landing(
+        request: Request,
+        game_id: str,
+        notice: str | None = Query(default=None),
+    ) -> HTMLResponse:
         game = active_repo.get_game(game_id)
         if game is None:
             raise HTTPException(status_code=404, detail="Game not found")
@@ -779,6 +895,7 @@ def create_app(
             bgstats_scheme_url=bgstats_scheme,
             bgg_url=build_bgg_game_url(game.bgg_id) if game.bgg_id else None,
             background_image_url=game.image_url or game.thumbnail_url,
+            notice=_parse_optional_str(notice),
         )
 
     @app.post("/games/{game_id}/sessions", dependencies=[Depends(require_owner)])
@@ -790,12 +907,18 @@ def create_app(
 
         form = await request.form()
         player_ids = [str(v).strip() for v in form.getlist("player_ids") if str(v).strip()]
+        inline_player_name = _parse_optional_str(str(form.get("inline_player_name") or ""))
+        svc = _sessions()
+        if inline_player_name:
+            created_player = svc.create_player(inline_player_name)
+            if created_player.player_id not in player_ids:
+                player_ids.append(created_player.player_id)
         location = str(form.get("location") or cfg.default_play_location)
         board = str(form.get("board") or "")
         comments = str(form.get("comments") or "")
         mode = _session_mode_from_action(str(form.get("action") or "stage"))
 
-        session = _sessions().create_session_for_game(
+        session = svc.create_session_for_game(
             cfg.default_user_id,
             game,
             player_ids=player_ids,
@@ -848,6 +971,7 @@ def create_app(
         game_id: str,
         name: Annotated[str, Form()],
         bgg_id: str | None = Form(default=None),
+        scoring_mode: str | None = Form(default=None),
         highest_wins: str | None = Form(default=None),
         no_points: str | None = Form(default=None),
     ) -> RedirectResponse:
@@ -860,17 +984,79 @@ def create_app(
             raise HTTPException(status_code=400, detail="Game name cannot be empty.")
 
         parsed_bgg_id = _parse_optional_int(bgg_id, "BGG ID")
+        resolved_highest, resolved_no_points = _parse_scoring_flags(
+            scoring_mode,
+            highest_wins,
+            no_points,
+        )
         update_fields: dict[str, Any] = {
             "name": clean_name,
             "bgg_id": parsed_bgg_id,
-            "highest_wins": highest_wins is not None,
-            "no_points": no_points is not None,
+            "highest_wins": resolved_highest,
+            "no_points": resolved_no_points,
         }
         if parsed_bgg_id != game.bgg_id:
             update_fields["image_url"] = None
             update_fields["thumbnail_url"] = None
         active_repo.put_game(game.model_copy(update=update_fields))
         return RedirectResponse(url=f"/games/{game_id}", status_code=303)
+
+    @app.post("/games/{game_id}/delete", dependencies=[Depends(require_owner)])
+    def delete_game_submit(game_id: str) -> RedirectResponse:
+        deleted = _registration().delete_game(game_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Game not found")
+        query = urlencode({"notice": f"Removed game: {deleted.name}."})
+        return RedirectResponse(url=f"/?{query}", status_code=303)
+
+    @app.post("/tags/{tag_id}/delete", dependencies=[Depends(require_owner)])
+    def delete_tag_submit(
+        tag_id: str,
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            normalized = normalize_tag_id(tag_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        deleted = _registration().unregister_tag(normalized)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Tag not found")
+        msg = (
+            f"Unregistered tag {deleted.tag_id}."
+            if deleted.status == "REGISTERED"
+            else f"Removed tag {deleted.tag_id}."
+        )
+        target = next if (next and is_safe_redirect(next)) else "/admin/provision"
+        sep = "&" if "?" in target else "?"
+        return RedirectResponse(url=f"{target}{sep}{urlencode({'notice': msg})}", status_code=303)
+
+    @app.post("/tags/{tag_id}/location", dependencies=[Depends(require_owner)])
+    def update_tag_location_submit(
+        tag_id: str,
+        location: str | None = Form(default=None),
+        next: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        try:
+            normalized = normalize_tag_id(tag_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            updated = _registration().update_action_tag_location(
+                normalized,
+                location=_parse_optional_str(location),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Tag not found")
+        msg = (
+            f"Updated tag {updated.tag_id} location to {updated.location}."
+            if updated.location
+            else f"Cleared location on tag {updated.tag_id}."
+        )
+        target = next if (next and is_safe_redirect(next)) else "/admin/provision"
+        sep = "&" if "?" in target else "?"
+        return RedirectResponse(url=f"{target}{sep}{urlencode({'notice': msg})}", status_code=303)
 
     # ------------------------------------------------------------------
     # Tagless / Ad-Hoc Plays & Play History
@@ -892,6 +1078,7 @@ def create_app(
         prompt: str | None = Query(default=None),
         mode: str = Query(default="stage"),
         tab: str = Query(default="adhoc"),
+        location: str | None = Query(default=None),
     ) -> HTMLResponse:
         games = active_repo.list_games()
         shelves = active_repo.list_shelves()
@@ -904,7 +1091,7 @@ def create_app(
             games=games,
             shelves=shelves,
             players=players,
-            default_play_location=cfg.default_play_location,
+            default_play_location=_parse_optional_str(location) or cfg.default_play_location,
             prompt=_parse_optional_str(prompt),
             preferred_mode=mode if mode in {"stage", "start", "scorecard"} else "stage",
             active_tab=active_tab,
@@ -915,12 +1102,17 @@ def create_app(
         form = await request.form()
         source_mode = str(form.get("source_mode") or "adhoc").strip().lower()
         player_ids = [str(v).strip() for v in form.getlist("player_ids") if str(v).strip()]
+        inline_player_name = _parse_optional_str(str(form.get("inline_player_name") or ""))
         location = str(form.get("location") or cfg.default_play_location)
         board = str(form.get("board") or "")
         comments = str(form.get("comments") or "")
         mode = _session_mode_from_action(str(form.get("action") or "stage"))
 
         svc = _sessions()
+        if inline_player_name:
+            created_player = svc.create_player(inline_player_name)
+            if created_player.player_id not in player_ids:
+                player_ids.append(created_player.player_id)
         if source_mode == "library":
             library_game_id = _parse_optional_str(str(form.get("library_game_id") or ""))
             if not library_game_id:
@@ -945,8 +1137,15 @@ def create_app(
                 str(raw_bgg) if raw_bgg is not None else None,
                 "BGG ID",
             )
-            highest_wins = form.get("highest_wins") is not None
-            no_points = form.get("no_points") is not None
+            raw_scoring_mode = form.get("scoring_mode")
+            scoring_mode = _parse_optional_str(
+                str(raw_scoring_mode) if raw_scoring_mode is not None else None
+            )
+            highest_wins, no_points = _parse_scoring_flags(
+                scoring_mode,
+                "true" if form.get("highest_wins") is not None else None,
+                "true" if form.get("no_points") is not None else None,
+            )
             add_to_library = form.get("add_to_library") is not None
             shelf_id = _parse_optional_str(str(form.get("shelf_id") or ""))
             image_url, thumbnail_url = _fetch_bgg_artwork(parsed_bgg_id)
@@ -1007,7 +1206,7 @@ def create_app(
         elapsed_seconds = svc.compute_elapsed_seconds(session, now_epoch)
         all_players = active_repo.list_players(include_inactive=False)
         selected_player_ids = {p.player_id for p in session.players if p.player_id}
-        available_players = [p for p in all_players if p.player_id not in selected_player_ids]
+        guest_players = [p for p in session.players if not p.player_id]
 
         return _render(
             request,
@@ -1015,7 +1214,9 @@ def create_app(
             title=f"Playing: {session.game_name}",
             session=session,
             elapsed_seconds=elapsed_seconds,
-            available_players=available_players,
+            players=all_players,
+            selected_player_ids=selected_player_ids,
+            guest_players=guest_players,
             event=_parse_optional_str(event),
             background_image_url=session.image_url or session.thumbnail_url,
             hide_session_banner=True,
@@ -1063,6 +1264,26 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/sessions/{session_id}/players", dependencies=[Depends(require_owner)])
+    async def session_set_players_submit(request: Request, session_id: str) -> RedirectResponse:
+        form = await request.form()
+        player_ids = [str(v).strip() for v in form.getlist("player_ids") if str(v).strip()]
+        keep_guests = [
+            str(v).strip() for v in form.getlist("keep_guest_source_ids") if str(v).strip()
+        ]
+        inline_player_name = _parse_optional_str(str(form.get("inline_player_name") or ""))
+        try:
+            _sessions().set_session_players(
+                session_id,
+                player_ids=player_ids,
+                keep_guest_source_ids=keep_guests,
+                inline_player_name=inline_player_name,
+            )
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return RedirectResponse(url=f"/sessions/{session_id}", status_code=303)
 
     @app.post("/sessions/{session_id}/players/add", dependencies=[Depends(require_owner)])
     def session_add_player_submit(
@@ -1236,17 +1457,17 @@ def create_app(
         request: Request,
         *,
         sync_status: str | None = None,
+        notice: str | None = None,
         generated_tag_id: str | None = None,
         generated_url: str | None = None,
     ) -> HTMLResponse:
         all_tags = active_repo.list_tags()
-        recent_tags = all_tags[:50]
 
         has_game_tags = any(
-            t.status == "REGISTERED" and t.tag_type == "GAME" and t.entity_id for t in recent_tags
+            t.status == "REGISTERED" and t.tag_type == "GAME" and t.entity_id for t in all_tags
         )
         has_shelf_tags = any(
-            t.status == "REGISTERED" and t.tag_type == "SHELF" and t.entity_id for t in recent_tags
+            t.status == "REGISTERED" and t.tag_type == "SHELF" and t.entity_id for t in all_tags
         )
         games_by_id = {g.game_id: g for g in active_repo.list_games()} if has_game_tags else {}
         shelves_by_id = (
@@ -1254,7 +1475,7 @@ def create_app(
         )
 
         tag_items: list[dict[str, Any]] = []
-        for t in recent_tags:
+        for t in all_tags:
             entity_name: str | None = None
             entity_url: str | None = None
             if t.status == "REGISTERED":
@@ -1265,8 +1486,12 @@ def create_app(
                     entity_name = shelves_by_id[t.entity_id].name
                     entity_url = f"/view/shelf/{t.entity_id}"
                 elif t.tag_type == "ACTION" and t.action_type:
-                    entity_name = t.action_type
+                    entity_name = (
+                        f"{t.action_type} · {t.location}" if t.location else t.action_type
+                    )
                     entity_url = f"/view/action/{t.action_type}"
+                    if t.location:
+                        entity_url = f"{entity_url}?{urlencode({'location': t.location})}"
             tag_items.append(
                 {
                     "tag": t,
@@ -1284,6 +1509,7 @@ def create_app(
             generated_tag_id=generated_tag_id,
             generated_url=generated_url,
             sync_status=sync_status,
+            notice=notice,
         )
 
     @app.get(
@@ -1294,8 +1520,13 @@ def create_app(
     def admin_provision_page(
         request: Request,
         sync_status: str | None = Query(default=None),
+        notice: str | None = Query(default=None),
     ) -> HTMLResponse:
-        return _render_provision_page(request, sync_status=sync_status)
+        return _render_provision_page(
+            request,
+            sync_status=sync_status,
+            notice=_parse_optional_str(notice),
+        )
 
     @app.post(
         "/admin/provision",
@@ -1309,6 +1540,23 @@ def create_app(
             request,
             generated_tag_id=tag.tag_id,
             generated_url=_tag_url(tag.tag_id),
+        )
+
+    @app.post("/admin/provision/generate.csv", dependencies=[Depends(require_owner)])
+    def admin_generate_csv(count: int = Form(default=25)) -> Response:
+        if count < 1 or count > 500:
+            raise HTTPException(status_code=400, detail="Count must be between 1 and 500.")
+        tags = active_repo.generate_tag_ids(count=count)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["tag_id", "url"])
+        for t in tags:
+            writer.writerow([t.tag_id, _tag_url(t.tag_id)])
+        filename = f"nfc-tags-new-{count}.csv"
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
     @app.get("/admin/provision/export.csv", dependencies=[Depends(require_owner)])
@@ -1511,13 +1759,20 @@ def create_app(
         return {"session": session.model_dump()}
 
     @app.post("/api/table/start", dependencies=[Depends(require_owner)])
-    def api_table_start() -> dict[str, Any]:
-        event, session = _sessions().handle_table_start(cfg.default_user_id)
+    def api_table_start(location: str | None = Query(default=None)) -> dict[str, Any]:
+        clean_location = _parse_optional_str(location)
+        event, session = _sessions().handle_table_start(
+            cfg.default_user_id,
+            location=clean_location,
+        )
         if session is None:
+            params: dict[str, str] = {"prompt": "start_timer"}
+            if clean_location:
+                params["location"] = clean_location
             return {
                 "event": "no_session",
                 "session": None,
-                "redirect_url": "/plays/new?prompt=start_timer",
+                "redirect_url": f"/plays/new?{urlencode(params)}",
                 "message": "No active game staged.",
             }
         return {
@@ -1526,6 +1781,23 @@ def create_app(
             "redirect_url": f"/sessions/{session.session_id}?event={event.lower()}",
             "message": f"{session.game_name}: {event.lower().replace('_', ' ')}.",
         }
+
+    @app.post("/api/sessions/{session_id}/players", dependencies=[Depends(require_owner)])
+    def api_set_session_players(
+        session_id: str,
+        body: SessionPlayersUpdateRequest,
+    ) -> dict[str, Any]:
+        try:
+            session = _sessions().set_session_players(
+                session_id,
+                player_ids=body.player_ids,
+                keep_guest_source_ids=body.keep_guest_source_ids,
+                inline_player_name=body.inline_player_name,
+            )
+        except ValueError as exc:
+            status = 404 if "not found" in str(exc).lower() else 400
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return {"session": session.model_dump()}
 
     @app.post("/api/table/end", dependencies=[Depends(require_owner)])
     def api_table_end() -> dict[str, Any]:

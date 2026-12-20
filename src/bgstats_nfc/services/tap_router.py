@@ -85,7 +85,12 @@ class TapRouter:
             return self._handle_game_tap(tag_id, tag.entity_id, user_id, now)
 
         if tag.tag_type == "ACTION":
-            return self._handle_action_tap(tag_id, tag.action_type, user_id)
+            return self._handle_action_tap(
+                tag_id,
+                tag.action_type,
+                user_id,
+                location=tag.location,
+            )
 
         return TapResult(
             kind="REGISTER",
@@ -99,16 +104,28 @@ class TapRouter:
         tag_id: str,
         action_type: str | None,
         user_id: str,
+        *,
+        location: str | None = None,
     ) -> TapResult:
+        clean_location = location.strip() if location and location.strip() else None
         if action_type == "START_TIMER":
-            event, session = self.session_service.handle_table_start(user_id)
+            event, session = self.session_service.handle_table_start(
+                user_id,
+                location=clean_location,
+            )
             if event == "NO_SESSION" or session is None:
+                params: dict[str, str] = {"prompt": "start_timer"}
+                if clean_location:
+                    params["location"] = clean_location
+                meta: dict[str, Any] = {"action_type": "START_TIMER", "event": "no_session"}
+                if clean_location:
+                    meta["location"] = clean_location
                 return TapResult(
                     kind="TABLE_NO_SESSION",
                     tag_id=tag_id,
-                    redirect_url="/plays/new?prompt=start_timer",
+                    redirect_url=f"/plays/new?{urlencode(params)}",
                     message="No active game staged — pick or enter a game to start playing.",
-                    metadata={"action_type": "START_TIMER", "event": "no_session"},
+                    metadata=meta,
                 )
             kind_map: dict[str, TapActionKind] = {
                 "STARTED": "TIMER_STARTED",
@@ -116,17 +133,20 @@ class TapRouter:
                 "ALREADY_RUNNING": "TIMER_ALREADY_RUNNING",
             }
             event_param = event.lower()
+            meta = {
+                "action_type": "START_TIMER",
+                "session_id": session.session_id,
+                "game_name": session.game_name,
+                "event": event_param,
+            }
+            if clean_location:
+                meta["location"] = clean_location
             return TapResult(
                 kind=kind_map.get(event, "TIMER_STARTED"),
                 tag_id=tag_id,
                 redirect_url=f"/sessions/{session.session_id}?event={event_param}",
                 message=f"{session.game_name}: {event_param.replace('_', ' ')}.",
-                metadata={
-                    "action_type": "START_TIMER",
-                    "session_id": session.session_id,
-                    "game_name": session.game_name,
-                    "event": event_param,
-                },
+                metadata=meta,
             )
 
         if action_type == "END_TIMER":

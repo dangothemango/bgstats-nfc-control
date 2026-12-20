@@ -193,19 +193,127 @@ class RegistrationService:
         raw_tag_id: str,
         *,
         action_type: ActionType,
+        location: str | None = None,
     ) -> TagRecord:
         """Bind a tag to a table action trigger (START_TIMER / END_TIMER)."""
         tag_id = normalize_tag_id(raw_tag_id)
         existing_tag = self.repo.get_tag(tag_id)
         now = utc_now_iso()
+        clean_location = (
+            (location.strip() or None)
+            if (action_type == "START_TIMER" and location is not None)
+            else None
+        )
         return self.repo.upsert_tag(
             TagRecord(
                 tag_id=tag_id,
                 status="REGISTERED",
                 tag_type="ACTION",
                 action_type=action_type,
+                location=clean_location,
                 batch_id=existing_tag.batch_id if existing_tag else None,
                 created_at=existing_tag.created_at if existing_tag else now,
                 updated_at=now,
             )
         )
+
+    def update_action_tag_location(
+        self,
+        raw_tag_id: str,
+        *,
+        location: str | None,
+    ) -> TagRecord | None:
+        """Update or clear the play location assigned to a registered START_TIMER tag."""
+        tag_id = normalize_tag_id(raw_tag_id)
+        tag = self.repo.get_tag(tag_id)
+        if tag is None:
+            return None
+        if (
+            tag.status != "REGISTERED"
+            or tag.tag_type != "ACTION"
+            or tag.action_type != "START_TIMER"
+        ):
+            raise ValueError("Only registered Table Start Timer tags support a play location.")
+        clean_location = (location.strip() or None) if location is not None else None
+        return self.repo.upsert_tag(tag.model_copy(update={"location": clean_location}))
+
+    def unregister_tag(self, raw_tag_id: str) -> TagRecord | None:
+        """Delete a tag record and unlink tag_id from its bound game or shelf, if any."""
+        tag_id = normalize_tag_id(raw_tag_id)
+        tag = self.repo.get_tag(tag_id)
+        if tag is None:
+            return None
+
+        if tag.status == "REGISTERED" and tag.entity_id:
+            if tag.tag_type == "GAME":
+                game = self.repo.get_game(tag.entity_id)
+                if game is not None and game.tag_id == tag.tag_id:
+                    self.repo.put_game(game.model_copy(update={"tag_id": None}))
+            elif tag.tag_type == "SHELF":
+                shelf = self.repo.get_shelf(tag.entity_id)
+                if shelf is not None and shelf.tag_id == tag.tag_id:
+                    self.repo.put_shelf(shelf.model_copy(update={"tag_id": None}))
+
+        self.repo.delete_tag(tag.tag_id)
+        return tag
+
+    def delete_game(self, game_id: str) -> GameRecord | None:
+        """Delete a game record and any GAME tag(s) bound to it."""
+        game = self.repo.get_game(game_id)
+        if game is None:
+            return None
+
+        bound_tag_ids: set[str] = set()
+        if game.tag_id:
+            try:
+                bound_tag_ids.add(normalize_tag_id(game.tag_id))
+            except ValueError:
+                pass
+        for tag in self.repo.list_tags():
+            if tag.tag_type == "GAME" and tag.entity_id == game_id:
+                bound_tag_ids.add(tag.tag_id)
+
+        for tid in bound_tag_ids:
+            self.repo.delete_tag(tid)
+        self.repo.delete_game(game_id)
+        return game
+
+    def delete_shelf(
+        self,
+        shelf_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> ShelfRecord | None:
+        """Delete a shelf record, unassign its games, clear shelf mode, and delete bound tags."""
+        shelf = self.repo.get_shelf(shelf_id)
+        if shelf is None:
+            return None
+
+        for game in self.repo.list_games():
+            if game.shelf_id == shelf_id:
+                self.repo.update_game_shelf(
+                    game_id=game.game_id,
+                    shelf_id=None,
+                    shelf_name=None,
+                    room=None,
+                )
+
+        if user_id:
+            active = self.repo.get_shelf_mode(user_id)
+            if active is not None and active.active_shelf_id == shelf_id:
+                self.repo.clear_shelf_mode(user_id)
+
+        bound_tag_ids: set[str] = set()
+        if shelf.tag_id:
+            try:
+                bound_tag_ids.add(normalize_tag_id(shelf.tag_id))
+            except ValueError:
+                pass
+        for tag in self.repo.list_tags():
+            if tag.tag_type == "SHELF" and tag.entity_id == shelf_id:
+                bound_tag_ids.add(tag.tag_id)
+
+        for tid in bound_tag_ids:
+            self.repo.delete_tag(tid)
+        self.repo.delete_shelf(shelf_id)
+        return shelf

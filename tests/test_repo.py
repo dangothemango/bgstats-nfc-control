@@ -164,3 +164,34 @@ def test_session_version_defaults_empty_and_rotates(repo: NfcRepository) -> None
     assert len(v2) == 32
     assert v2 != v1
     assert repo.get_session_version() == v2
+
+
+def test_delete_tag_game_and_shelf(repo: NfcRepository) -> None:
+    shelf = repo.put_shelf(ShelfRecord(shelf_id="shdel1", name="Delete Shelf", tag_id="shdeltag"))
+    game = repo.put_game(
+        GameRecord(
+            game_id="gmdel1",
+            name="Delete Game",
+            tag_id="gmdeltag",
+            source_game_id="src-del",
+        )
+    )
+    repo.upsert_tag(
+        TagRecord(tag_id="gmdeltag", status="REGISTERED", tag_type="GAME", entity_id="gmdel1")
+    )
+
+    assert repo.delete_tag("missing1") is None
+    assert repo.delete_game("missing-game") is None
+    assert repo.delete_shelf("missing-shelf") is None
+
+    deleted_tag = repo.delete_tag("GmDelTag")
+    assert deleted_tag is not None and deleted_tag.tag_id == "gmdeltag"
+    assert repo.get_tag("gmdeltag") is None
+
+    deleted_game = repo.delete_game(game.game_id)
+    assert deleted_game is not None and deleted_game.game_id == game.game_id
+    assert repo.get_game(game.game_id) is None
+
+    deleted_shelf = repo.delete_shelf(shelf.shelf_id)
+    assert deleted_shelf is not None and deleted_shelf.shelf_id == shelf.shelf_id
+    assert repo.get_shelf(shelf.shelf_id) is None

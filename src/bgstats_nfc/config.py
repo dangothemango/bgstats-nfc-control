@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import boto3
@@ -13,12 +14,18 @@ logger = logging.getLogger(__name__)
 
 
 class SecretResolver:
-    """Lazy, cold-start-cached resolver for SSM Parameter Store values."""
+    """Lazy, TTL-cached resolver for SSM Parameter Store values."""
 
-    def __init__(self, ssm_client: Any = None, region: str = "us-east-1") -> None:
+    def __init__(
+        self,
+        ssm_client: Any = None,
+        region: str = "us-east-1",
+        cache_ttl_seconds: int = 300,
+    ) -> None:
         self._ssm_client = ssm_client
         self._region = region
-        self._cache: dict[str, str | None] = {}
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._cache: dict[str, tuple[str | None, float]] = {}
 
     def _client(self) -> Any:
         if self._ssm_client is None:
@@ -26,19 +33,21 @@ class SecretResolver:
         return self._ssm_client
 
     def get_parameter(self, name: str) -> str | None:
-        """Fetch an SSM parameter once per cold start; return None if missing."""
-        if name in self._cache:
-            return self._cache[name]
+        """Fetch an SSM parameter with TTL caching; do not cache missing values."""
+        now = time.monotonic()
+        cached = self._cache.get(name)
+        if cached is not None and now < cached[1]:
+            return cached[0]
         try:
             resp = self._client().get_parameter(Name=name, WithDecryption=True)
             value = resp.get("Parameter", {}).get("Value")
-            self._cache[name] = value
+            self._cache[name] = (value, now + self._cache_ttl_seconds)
             return value
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in {"ParameterNotFound", "AccessDeniedException"}:
                 logger.info("Optional SSM parameter unavailable (%s): %s", code, name)
-                self._cache[name] = None
+                self._cache.pop(name, None)
                 return None
             raise
 
@@ -64,6 +73,11 @@ class Settings(BaseSettings):
     google_sheet_id: str | None = None
     google_service_account_json: str | None = None
     bgg_api_token: str | None = None
+    discord_bot_token: str | None = None
+    discord_channel_id: str | None = None
+    twitch_channel: str | None = None
+    twitch_client_id: str | None = None
+    twitch_client_secret: str | None = None
 
     auth_disabled: bool = False
     cookie_secure: bool = True
@@ -98,3 +112,18 @@ class Settings(BaseSettings):
 
     def get_bgg_api_token(self, resolver: SecretResolver | None = None) -> str | None:
         return self.resolve_secret(self.bgg_api_token, "bgg-api-token", resolver)
+
+    def get_discord_bot_token(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.discord_bot_token, "discord-bot-token", resolver)
+
+    def get_discord_channel_id(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.discord_channel_id, "discord-channel-id", resolver)
+
+    def get_twitch_channel(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.twitch_channel, "twitch-channel", resolver)
+
+    def get_twitch_client_id(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.twitch_client_id, "twitch-client-id", resolver)
+
+    def get_twitch_client_secret(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.twitch_client_secret, "twitch-client-secret", resolver)

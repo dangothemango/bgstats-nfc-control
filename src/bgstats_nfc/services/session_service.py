@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -23,7 +24,10 @@ from bgstats_nfc.services.bgstats import (
     BgStatsPlayPayload,
     build_create_play_url,
 )
+from bgstats_nfc.services.discord import DiscordNotifier
 from bgstats_nfc.services.registration import RegistrationService
+
+logger = logging.getLogger(__name__)
 
 SessionStartMode = Literal["stage", "start", "scorecard"]
 
@@ -48,9 +52,57 @@ class SessionService:
         self,
         repo: NfcRepository,
         clock: Callable[[], int] | None = None,
+        notifier: DiscordNotifier | None = None,
     ) -> None:
         self.repo = repo
         self.clock = clock or (lambda: int(time.time()))
+        self.notifier = notifier
+
+    def _maybe_notify_play_started(self, session: PlaySession) -> PlaySession:
+        if (
+            self.notifier is None
+            or session.status != "RUNNING"
+            or session.discord_start_posted_at is not None
+        ):
+            return session
+        try:
+            message_id = self.notifier.notify_play_started(session)
+        except Exception as exc:
+            logger.warning("Play start notification failed: %s", type(exc).__name__)
+            return session
+        if message_id:
+            return self.repo.put_session(
+                session.model_copy(
+                    update={
+                        "discord_message_id": message_id,
+                        "discord_start_posted_at": utc_now_iso(),
+                    }
+                )
+            )
+        return session
+
+    def _maybe_notify_play_ended(self, session: PlaySession) -> PlaySession:
+        if (
+            self.notifier is None
+            or session.status != "COMPLETED"
+            or session.discord_end_posted_at is not None
+        ):
+            return session
+        try:
+            message_id = self.notifier.notify_play_ended(session)
+        except Exception as exc:
+            logger.warning("Play end notification failed: %s", type(exc).__name__)
+            return session
+        if message_id:
+            return self.repo.put_session(
+                session.model_copy(
+                    update={
+                        "discord_message_id": message_id,
+                        "discord_end_posted_at": utc_now_iso(),
+                    }
+                )
+            )
+        return session
 
     # ------------------------------------------------------------------
     # Timer Math
@@ -227,6 +279,8 @@ class SessionService:
         )
         stored = self.repo.put_session(session)
         self.repo.set_active_session_id(user_id, stored.session_id)
+        if stored.status == "RUNNING":
+            stored = self._maybe_notify_play_started(stored)
         return stored
 
     def create_session_for_game(
@@ -325,44 +379,56 @@ class SessionService:
     # Table Action & Timer State Transitions
     # ------------------------------------------------------------------
 
-    def handle_table_start(self, user_id: str) -> tuple[str, PlaySession | None]:
+    def handle_table_start(
+        self,
+        user_id: str,
+        *,
+        location: str | None = None,
+    ) -> tuple[str, PlaySession | None]:
         """Start or resume the active session timer when Table Start is tapped."""
         session = self.repo.get_active_session(user_id)
         if session is None:
             return ("NO_SESSION", None)
 
+        clean_location = location.strip() if location and location.strip() else None
         now = self.clock()
         if session.status == "STAGED":
-            updated = self.repo.put_session(
-                session.model_copy(
-                    update={
-                        "status": "RUNNING",
-                        "started_at": now,
-                        "paused_at": None,
-                        "ended_at": None,
-                    }
-                )
-            )
+            updates: dict[str, object] = {
+                "status": "RUNNING",
+                "started_at": now,
+                "paused_at": None,
+                "ended_at": None,
+            }
+            if clean_location:
+                updates["location"] = clean_location
+            updated = self.repo.put_session(session.model_copy(update=updates))
+            updated = self._maybe_notify_play_started(updated)
             return ("STARTED", updated)
 
         if session.status == "PAUSED":
             paused_delta = max(0, now - (session.paused_at or now))
-            updated = self.repo.put_session(
-                session.model_copy(
-                    update={
-                        "status": "RUNNING",
-                        "paused_at": None,
-                        "paused_seconds": session.paused_seconds + paused_delta,
-                    }
-                )
-            )
+            updates = {
+                "status": "RUNNING",
+                "paused_at": None,
+                "paused_seconds": session.paused_seconds + paused_delta,
+            }
+            if clean_location:
+                updates["location"] = clean_location
+            updated = self.repo.put_session(session.model_copy(update=updates))
+            updated = self._maybe_notify_play_started(updated)
             return ("RESUMED", updated)
 
         if session.status == "SCORING":
+            if clean_location and session.location != clean_location:
+                self.repo.put_session(session.model_copy(update={"location": clean_location}))
             updated = self.resume_session(session.session_id)
             return ("RESUMED", updated)
 
         if session.status == "RUNNING":
+            if clean_location and session.location != clean_location:
+                session = self.repo.put_session(
+                    session.model_copy(update={"location": clean_location})
+                )
             return ("ALREADY_RUNNING", session)
 
         return ("NO_SESSION", None)
@@ -421,7 +487,7 @@ class SessionService:
             return session
         if session.status in {"PAUSED", "SCORING"}:
             return self.resume_session(session_id)
-        return self.repo.put_session(
+        started = self.repo.put_session(
             session.model_copy(
                 update={
                     "status": "RUNNING",
@@ -431,6 +497,7 @@ class SessionService:
                 }
             )
         )
+        return self._maybe_notify_play_started(started)
 
     def pause_session(self, session_id: str) -> PlaySession:
         session = self.repo.get_session(session_id)
@@ -455,7 +522,7 @@ class SessionService:
 
         now = self.clock()
         if session.status == "STAGED" or session.started_at is None:
-            return self.repo.put_session(
+            resumed = self.repo.put_session(
                 session.model_copy(
                     update={
                         "status": "RUNNING",
@@ -466,13 +533,14 @@ class SessionService:
                     }
                 )
             )
+            return self._maybe_notify_play_started(resumed)
 
         if session.status == "PAUSED":
             paused_delta = max(0, now - (session.paused_at or now))
         else:  # SCORING
             paused_delta = max(0, now - (session.ended_at or now))
 
-        return self.repo.put_session(
+        resumed = self.repo.put_session(
             session.model_copy(
                 update={
                     "status": "RUNNING",
@@ -482,6 +550,7 @@ class SessionService:
                 }
             )
         )
+        return self._maybe_notify_play_started(resumed)
 
     def stop_session(self, session_id: str) -> PlaySession:
         session = self.repo.get_session(session_id)
@@ -586,6 +655,59 @@ class SessionService:
             raise ValueError("Player index out of range.")
         players = [p for i, p in enumerate(session.players) if i != index]
         return self.repo.put_session(session.model_copy(update={"players": players}))
+
+    def set_session_players(
+        self,
+        session_id: str,
+        *,
+        player_ids: list[str],
+        keep_guest_source_ids: list[str] | None = None,
+        inline_player_name: str | None = None,
+    ) -> PlaySession:
+        """Replace saved/guest players on an open session from checkbox selections."""
+        session = self.repo.get_session(session_id)
+        if session is None:
+            raise ValueError(f"Session not found: {session_id}")
+        if session.status in {"COMPLETED", "CANCELLED"}:
+            raise ValueError(f"Cannot edit players on {session.status} session.")
+
+        selected_ids = [pid.strip() for pid in player_ids if pid and pid.strip()]
+        clean_inline = (inline_player_name or "").strip()
+        if clean_inline:
+            created = self.create_player(clean_inline)
+            if created.player_id not in selected_ids:
+                selected_ids.append(created.player_id)
+
+        existing_by_id = {p.player_id: p for p in session.players if p.player_id}
+        all_saved = {p.player_id: p for p in self.repo.list_players(include_inactive=False)}
+
+        updated_players: list[SessionPlayer] = []
+        seen_ids: set[str] = set()
+        for pid in selected_ids:
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            if pid in existing_by_id:
+                updated_players.append(existing_by_id[pid])
+                continue
+            saved = all_saved.get(pid) or self.repo.get_player(pid)
+            if saved is not None:
+                updated_players.append(
+                    SessionPlayer(
+                        player_id=saved.player_id,
+                        name=saved.name,
+                        source_player_id=saved.source_player_id,
+                    )
+                )
+
+        keep_guests = set(keep_guest_source_ids) if keep_guest_source_ids is not None else None
+        for existing in session.players:
+            if existing.player_id is not None:
+                continue
+            if keep_guests is None or existing.source_player_id in keep_guests:
+                updated_players.append(existing)
+
+        return self.repo.put_session(session.model_copy(update={"players": updated_players}))
 
     # ------------------------------------------------------------------
     # Completion, Ranking & BG Stats Handoff
@@ -719,6 +841,7 @@ class SessionService:
                 if entry.player_id and entry.player_id not in seen_player_ids:
                     seen_player_ids.add(entry.player_id)
                     self.repo.increment_player_play_stats(entry.player_id, played_ts)
+            completed = self._maybe_notify_play_ended(completed)
 
         return completed
 

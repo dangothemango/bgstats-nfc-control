@@ -235,6 +235,15 @@ class NfcRepository:
                 raise
         return deleted
 
+    def delete_tag(self, tag_id: str) -> TagRecord | None:
+        """Delete a tag record by ID and return the prior record if it existed."""
+        normalized = normalize_tag_id(tag_id)
+        existing = self.get_tag(normalized)
+        if existing is None:
+            return None
+        self.table.delete_item(Key={"PK": f"TAG#{normalized}", "SK": "META"})
+        return existing
+
     # ------------------------------------------------------------------
     # Games
     # ------------------------------------------------------------------
@@ -292,6 +301,14 @@ class NfcRepository:
         )
         return GameRecord.model_validate(_strip_keys(resp["Attributes"]))
 
+    def delete_game(self, game_id: str) -> GameRecord | None:
+        """Delete a game record by ID and return the prior record if it existed."""
+        existing = self.get_game(game_id)
+        if existing is None:
+            return None
+        self.table.delete_item(Key={"PK": f"GAME#{game_id}", "SK": "META"})
+        return existing
+
     # ------------------------------------------------------------------
     # Shelves
     # ------------------------------------------------------------------
@@ -324,6 +341,14 @@ class NfcRepository:
         shelves = [ShelfRecord.model_validate(it) for it in raw_items]
         shelves.sort(key=lambda s: s.name.lower())
         return shelves
+
+    def delete_shelf(self, shelf_id: str) -> ShelfRecord | None:
+        """Delete a shelf record by ID and return the prior record if it existed."""
+        existing = self.get_shelf(shelf_id)
+        if existing is None:
+            return None
+        self.table.delete_item(Key={"PK": f"SHELF#{shelf_id}", "SK": "META"})
+        return existing
 
     # ------------------------------------------------------------------
     # Ephemeral Shelf Mode State

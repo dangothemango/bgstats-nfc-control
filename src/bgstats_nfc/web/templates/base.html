@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="{% if theme == '8bit' %}#141026{% elif theme == 'classic' %}#0f1117{% else %}#070811{% endif %}">
   <title>{{ title | default("BG Stats NFC Control") }}</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v={{ style_version | default('1') }}">
 </head>
 <body{% if background_image_url %} class="has-cover-bg"{% endif %}>
   {% if background_image_url %}
@@ -76,6 +76,6 @@
       {% block content %}{% endblock %}
     </main>
   </div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={{ script_version | default('1') }}"></script>
 </body>
 </html>

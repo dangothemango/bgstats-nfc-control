@@ -230,10 +230,15 @@
   if (regGameNameInput && regSuggestionsEl) {
     var regBggIdInput = document.getElementById("game-bgg-id");
     var regShelfSelect = document.getElementById("game-shelf-id");
-    var regHighestWinsCheckbox = document.getElementById("game-highest-wins");
-    var regNoPointsCheckbox = document.getElementById("game-no-points");
+    var regForm = regGameNameInput.closest("form");
     var regStatusEl = document.getElementById("game-name-status");
     var regExistingGameSelect = document.getElementById("existing-game-id");
+    var setScoringMode = function (mode) {
+      if (!regForm) return;
+      regForm.querySelectorAll('input[name="scoring_mode"]').forEach(function (radio) {
+        radio.checked = radio.value === mode;
+      });
+    };
     var defaultShelfId = regShelfSelect ? regShelfSelect.value : "";
     var autocompleteWrap = regGameNameInput.closest(".autocomplete-wrap");
     var debounceTimer = null;
@@ -282,8 +287,7 @@
         regGameNameInput.value = "";
         if (regBggIdInput) regBggIdInput.value = "";
         if (regShelfSelect) regShelfSelect.value = defaultShelfId;
-        if (regHighestWinsCheckbox) regHighestWinsCheckbox.checked = true;
-        if (regNoPointsCheckbox) regNoPointsCheckbox.checked = false;
+        setScoringMode("highest");
         setStatus("");
         return;
       }
@@ -295,12 +299,14 @@
         var optShelfId = opt.getAttribute("data-shelf-id") || "";
         regShelfSelect.value = optShelfId || defaultShelfId;
       }
-      if (regHighestWinsCheckbox) {
-        regHighestWinsCheckbox.checked =
-          opt.getAttribute("data-highest-wins") !== "false";
-      }
-      if (regNoPointsCheckbox) {
-        regNoPointsCheckbox.checked = opt.getAttribute("data-no-points") === "true";
+      var isNoPoints = opt.getAttribute("data-no-points") === "true";
+      var isHighestWins = opt.getAttribute("data-highest-wins") !== "false";
+      if (isNoPoints) {
+        setScoringMode("no_points");
+      } else if (!isHighestWins) {
+        setScoringMode("lowest");
+      } else {
+        setScoringMode("highest");
       }
       closeMenu();
       setStatus(
@@ -598,13 +604,32 @@
   document.querySelectorAll("[data-inline-add-player]").forEach(function (widget) {
     var input = widget.querySelector("[data-inline-player-input]");
     var btn = widget.querySelector("[data-inline-player-btn]");
-    var container = document.querySelector("[data-player-chip-container]");
+    var statusEl = widget.querySelector("[data-inline-player-status]");
+    var scope = widget.closest("form") || document;
+    var container = scope.querySelector("[data-player-chip-container]");
     if (!input || !btn || !container) return;
+
+    var setInlineStatus = function (msg, isError) {
+      if (!statusEl) return;
+      if (!msg) {
+        statusEl.textContent = "";
+        statusEl.hidden = true;
+        statusEl.style.color = "";
+        return;
+      }
+      statusEl.textContent = msg;
+      statusEl.hidden = false;
+      statusEl.style.color = isError ? "var(--danger)" : "";
+    };
 
     var submitInlinePlayer = function () {
       var rawName = (input.value || "").trim();
-      if (!rawName) return;
+      if (!rawName) {
+        input.focus();
+        return;
+      }
       btn.disabled = true;
+      setInlineStatus("Adding player...", false);
       fetch("/api/players", {
         method: "POST",
         credentials: "same-origin",
@@ -612,12 +637,27 @@
         body: JSON.stringify({ name: rawName, is_default: false }),
       })
         .then(function (resp) {
-          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          if (!resp.ok) {
+            return resp
+              .json()
+              .catch(function () {
+                return null;
+              })
+              .then(function (errData) {
+                var detail =
+                  errData && typeof errData.detail === "string"
+                    ? errData.detail
+                    : "HTTP " + resp.status;
+                throw new Error(detail);
+              });
+          }
           return resp.json();
         })
         .then(function (data) {
           var player = data && data.player;
-          if (!player || !player.player_id) return;
+          if (!player || !player.player_id) {
+            throw new Error("Invalid server response");
+          }
 
           var existingInput = null;
           container.querySelectorAll('input[name="player_ids"]').forEach(function (cb) {
@@ -625,6 +665,7 @@
           });
           if (existingInput) {
             existingInput.checked = true;
+            existingInput.dispatchEvent(new Event("change", { bubbles: true }));
           } else {
             var label = document.createElement("label");
             label.className = "player-chip";
@@ -638,10 +679,16 @@
             label.appendChild(cb);
             label.appendChild(span);
             container.appendChild(label);
+            cb.dispatchEvent(new Event("change", { bubbles: true }));
           }
-          var hint = document.querySelector("[data-no-players-hint]");
+          var hint = scope.querySelector("[data-no-players-hint]");
           if (hint) hint.style.display = "none";
           input.value = "";
+          setInlineStatus("Added " + player.name + ".", false);
+        })
+        .catch(function (err) {
+          var msg = err && err.message ? err.message : "request failed";
+          setInlineStatus("Could not add player: " + msg, true);
         })
         .finally(function () {
           btn.disabled = false;
@@ -656,6 +703,76 @@
       }
     });
   });
+
+  // 13b. Live-save player checkboxes on /sessions/{session_id}
+  document.querySelectorAll("form[data-session-players-url]").forEach(function (formEl) {
+    var apiUrl = formEl.getAttribute("data-session-players-url");
+    var container = formEl.querySelector("[data-player-chip-container]");
+    var countEl = document.querySelector("[data-session-player-count]");
+    var statusEl = formEl.querySelector("[data-inline-player-status]");
+    if (!apiUrl || !container) return;
+
+    var syncSessionPlayers = function () {
+      var playerIds = [];
+      container.querySelectorAll('input[name="player_ids"]:checked').forEach(function (cb) {
+        playerIds.push(cb.value);
+      });
+      var keepGuestIds = [];
+      container
+        .querySelectorAll('input[name="keep_guest_source_ids"]:checked')
+        .forEach(function (cb) {
+          keepGuestIds.push(cb.value);
+        });
+
+      fetch(apiUrl, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          player_ids: playerIds,
+          keep_guest_source_ids: keepGuestIds,
+        }),
+      })
+        .then(function (resp) {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          return resp.json();
+        })
+        .then(function (data) {
+          var players = data && data.session && Array.isArray(data.session.players)
+            ? data.session.players
+            : null;
+          if (countEl && players) {
+            countEl.textContent = String(players.length);
+          }
+        })
+        .catch(function (err) {
+          if (statusEl) {
+            statusEl.textContent =
+              "Could not save players: " + (err && err.message ? err.message : "request failed");
+            statusEl.hidden = false;
+            statusEl.style.color = "var(--danger)";
+          }
+        });
+    };
+
+    container.addEventListener("change", function (evt) {
+      if (evt.target && evt.target.matches('input[type="checkbox"]')) {
+        syncSessionPlayers();
+      }
+    });
+  });
+
+  // 13c. Toggle Table Action location input on /register/{tag_id}
+  var actionTypeSelect = document.getElementById("action-type");
+  var actionLocationWrap = document.getElementById("action-location-wrap");
+  if (actionTypeSelect && actionLocationWrap) {
+    var syncActionLocationVis = function () {
+      actionLocationWrap.style.display =
+        actionTypeSelect.value === "START_TIMER" ? "" : "none";
+    };
+    actionTypeSelect.addEventListener("change", syncActionLocationVis);
+    syncActionLocationVis();
+  }
 
   // 14. Scorecard auto-winner highlight + Add Row ([data-scorecard-form])
   var scorecardForm = document.querySelector("[data-scorecard-form]");

@@ -78,37 +78,41 @@
 </section>
 
 <section class="card">
-  <h2>Players ({{ session.players | length }})</h2>
-  {% if session.players %}
-    {% for p in session.players %}
-    <div class="list-item">
-      <div class="list-title">{{ p.name }}</div>
-      <form method="post" action="/sessions/{{ session.session_id }}/players/{{ loop.index0 }}/remove">
-        <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
-        <button type="submit" class="btn btn-secondary btn-sm">Remove</button>
-      </form>
-    </div>
-    {% endfor %}
-  {% else %}
-    <p class="small muted">No players added yet — add players below or on the Scorecard.</p>
-  {% endif %}
-
-  {% if available_players %}
-  <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row" style="margin-top: 12px;">
-    <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
-    <select name="player_id" aria-label="Add saved player">
-      {% for p in available_players %}
-      <option value="{{ p.player_id }}">{{ p.name }}</option>
+  <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+    <h2 style="margin: 0;">Players (<span data-session-player-count>{{ session.players | length }}</span>)</h2>
+    <a href="/players" class="small" style="flex: 0 0 auto;">Manage Players</a>
+  </div>
+  <form
+    method="post"
+    action="/sessions/{{ session.session_id }}/players"
+    data-session-players-url="/api/sessions/{{ session.session_id }}/players"
+    class="stack"
+  >
+    <div class="chip-grid" data-player-chip-container>
+      {% for p in players %}
+      <label class="player-chip">
+        <input type="checkbox" name="player_ids" value="{{ p.player_id }}" {% if p.player_id in selected_player_ids %}checked{% endif %}>
+        <span>{{ p.name }}</span>
+      </label>
       {% endfor %}
-    </select>
-    <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Add Saved</button>
-  </form>
-  {% endif %}
+      {% for g in guest_players %}
+      <label class="player-chip">
+        <input type="checkbox" name="keep_guest_source_ids" value="{{ g.source_player_id }}" checked>
+        <span>{{ g.name }}</span>
+      </label>
+      {% endfor %}
+    </div>
+    {% if not players and not guest_players %}
+    <p class="small muted" data-no-players-hint style="margin: 6px 0 0;">No saved players yet — add one below.</p>
+    {% endif %}
 
-  <form method="post" action="/sessions/{{ session.session_id }}/players/add" class="row" style="margin-top: 10px;">
-    <input type="hidden" name="next" value="/sessions/{{ session.session_id }}">
-    <input name="guest_name" type="text" placeholder="Add one-off guest name..." autocomplete="off">
-    <button type="submit" class="btn btn-secondary btn-sm" style="flex: 0 0 auto;">+ Guest</button>
+    <div class="stack" style="gap: 6px;" data-inline-add-player>
+      <div class="inline-add-row">
+        <input type="text" name="inline_player_name" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
+        <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+      </div>
+      <p class="small muted" data-inline-player-status hidden style="margin: 0;"></p>
+    </div>
   </form>
 </section>
 

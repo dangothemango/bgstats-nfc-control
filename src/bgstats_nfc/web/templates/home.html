@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Notice:</strong> {{ notice }}
+</section>
+{% endif %}
+
 <section class="card">
   <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
     <h2 style="margin: 0;">Play Tracking</h2>

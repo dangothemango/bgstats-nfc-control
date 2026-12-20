@@ -39,14 +39,21 @@
         {% endfor %}
       </select>
     </div>
-    <label class="checkbox-row">
-      <input type="checkbox" name="highest_wins" value="true" checked>
-      <span>Highest score wins</span>
-    </label>
-    <label class="checkbox-row">
-      <input type="checkbox" name="no_points" value="true">
-      <span>Win/loss only (no numeric points)</span>
-    </label>
+    <div>
+      <label style="margin-bottom: 4px;">Scoring</label>
+      <label class="checkbox-row">
+        <input type="radio" name="scoring_mode" value="highest" checked>
+        <span>Highest score wins</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="radio" name="scoring_mode" value="lowest">
+        <span>Lowest score wins</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="radio" name="scoring_mode" value="no_points">
+        <span>Win/loss only (no numeric points)</span>
+      </label>
+    </div>
     <button type="submit" class="btn btn-primary btn-block">Save Game</button>
     <a href="/" class="btn btn-secondary btn-block">Cancel</a>
   </form>

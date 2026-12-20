@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from unittest.mock import MagicMock
 
 from botocore.exceptions import ClientError
@@ -214,6 +215,7 @@ def test_secret_resolver_caches_and_handles_missing() -> None:
             {"Error": {"Code": "ParameterNotFound", "Message": "Not found"}},
             "GetParameter",
         ),
+        {"Parameter": {"Value": "sheet-123"}},
     ]
     resolver = SecretResolver(ssm_client=mock_ssm)
     settings = Settings(ssm_prefix="/bgstats-nfc")
@@ -221,8 +223,10 @@ def test_secret_resolver_caches_and_handles_missing() -> None:
     assert settings.get_owner_api_token(resolver) == "ssm-owner-secret"
     # Second call uses cache, no extra SSM request
     assert settings.get_owner_api_token(resolver) == "ssm-owner-secret"
+    # Missing parameter returns None and is NOT cached forever
     assert settings.get_google_sheet_id(resolver) is None
-    assert mock_ssm.get_parameter.call_count == 2
+    assert settings.get_google_sheet_id(resolver) == "sheet-123"
+    assert mock_ssm.get_parameter.call_count == 3
 
 
 def test_register_page_auto_populates_initial_shelf_during_shelf_mode(
@@ -1183,3 +1187,479 @@ def test_tagless_adhoc_play_entry_unowned_and_shortcuts_api(repo: NfcRepository)
     assert r_comp.json()["bgstats_url"].startswith(
         "https://app.bgstatsapp.com/createPlay.html?data="
     )
+
+
+def test_remove_games_shelves_and_unregister_tags(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+
+    # Unauthenticated requests are rejected across delete routes
+    assert client.post("/games/g1/delete").status_code == 401
+    assert client.post("/shelves/s1/delete").status_code == 401
+    assert client.post("/tags/tag00001/delete").status_code == 401
+
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Validation / 404 checks
+    assert client.post("/games/nonexistent/delete").status_code == 404
+    assert client.post("/shelves/nonexistent/delete").status_code == 404
+    assert client.post("/tags/nonexistent-too-long/delete").status_code == 400
+    assert client.post("/tags/zzzz9999/delete").status_code == 404
+
+    # Register a shelf, a tagged game, a tagless game, and an action tag
+    r_shelf = client.post(
+        "/register/shdel001/shelf",
+        data={"name": "Top Kallax", "room": "Den"},
+        follow_redirects=False,
+    )
+    assert r_shelf.status_code == 303
+    shelf_id = repo.list_shelves()[0].shelf_id
+
+    r_game1 = client.post(
+        "/register/gmdel001/game",
+        data={
+            "name": "Root",
+            "bgg_id": "237182",
+            "shelf_id": shelf_id,
+        },
+        follow_redirects=False,
+    )
+    assert r_game1.status_code == 303
+    game1_id = r_game1.headers["location"].split("/")[-1]
+
+    r_game2 = client.post(
+        "/games/new",
+        data={"name": "Oath", "shelf_id": shelf_id},
+        follow_redirects=False,
+    )
+    assert r_game2.status_code == 303
+    game2_id = r_game2.headers["location"].split("/")[-1]
+
+    assert (
+        client.post(
+            "/register/actdel01/action",
+            data={"action_type": "START_TIMER"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    # Log a completed play for Root before deleting it later
+    r_sess = client.post(
+        f"/games/{game1_id}/sessions",
+        data={"action": "scorecard", "location": "Home"},
+        follow_redirects=False,
+    )
+    sid = r_sess.headers["location"].split("/")[-2]
+    assert (
+        client.post(
+            f"/sessions/{sid}/complete",
+            data={"duration_min": "60", "location": "Home"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    # /admin/provision lists all tags with Unregister controls
+    r_prov = client.get("/admin/provision")
+    assert r_prov.status_code == 200
+    assert "Stored Tags (3)" in r_prov.text
+    assert 'action="/tags/gmdel001/delete"' in r_prov.text
+    assert 'action="/tags/shdel001/delete"' in r_prov.text
+    assert 'action="/tags/actdel01/delete"' in r_prov.text
+
+    # Unlink game tag -> keeps Root in library as tagless, deletes tag gmdel001
+    r_unlink = client.post(
+        "/tags/gmdel001/delete",
+        data={"next": f"/games/{game1_id}"},
+        follow_redirects=False,
+    )
+    assert r_unlink.status_code == 303
+    assert r_unlink.headers["location"].startswith(f"/games/{game1_id}?notice=")
+    assert repo.get_tag("gmdel001") is None
+    unlinked_game = repo.get_game(game1_id)
+    assert unlinked_game is not None and unlinked_game.tag_id is None
+
+    # Re-tapping unlinked tag routes to /register/gmdel001 and Root appears in untagged select
+    r_retap = client.get("/t/gmdel001", follow_redirects=False)
+    assert r_retap.status_code == 303
+    assert r_retap.headers["location"] == "/register/gmdel001"
+    assert "Root" in client.get("/register/gmdel001").text
+
+    # Re-attach gmdel001 to Root, then delete the game altogether
+    assert (
+        client.post(
+            "/register/gmdel001/game",
+            data={"existing_game_id": game1_id},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    r_del_game1 = client.post(f"/games/{game1_id}/delete", follow_redirects=False)
+    assert r_del_game1.status_code == 303
+    assert r_del_game1.headers["location"].startswith("/?notice=")
+    assert repo.get_game(game1_id) is None
+    assert repo.get_tag("gmdel001") is None
+
+    # Re-tapping deleted game's tag goes back to registration; play history still renders cleanly
+    r_after_del = client.get("/t/gmdel001", follow_redirects=False)
+    assert r_after_del.headers["location"] == "/register/gmdel001"
+    r_plays = client.get("/plays")
+    assert r_plays.status_code == 200
+    assert "Root" in r_plays.text
+    assert client.get(f"/sessions/{sid}/done").status_code == 200
+
+    # Delete tagless game Oath
+    r_del_game2 = client.post(f"/games/{game2_id}/delete", follow_redirects=False)
+    assert r_del_game2.status_code == 303
+    assert repo.get_game(game2_id) is None
+
+    # Re-create an untagged game on the shelf to verify shelf deletion unassigns it
+    assert (
+        client.post(
+            "/games/new",
+            data={"name": "Pax Pamir", "shelf_id": shelf_id},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    pax_id = repo.list_games()[0].game_id
+
+    # Enter shelf mode, then unregister action tag and shelf tag from /admin/provision
+    assert client.get("/t/shdel001", follow_redirects=False).status_code == 303
+    assert repo.get_shelf_mode("owner") is not None
+
+    r_del_action = client.post("/tags/actdel01/delete", follow_redirects=False)
+    assert r_del_action.status_code == 303
+    assert repo.get_tag("actdel01") is None
+
+    r_del_shelf_tag = client.post(
+        "/tags/shdel001/delete",
+        data={"next": f"/view/shelf/{shelf_id}"},
+        follow_redirects=False,
+    )
+    assert r_del_shelf_tag.status_code == 303
+    assert repo.get_tag("shdel001") is None
+    shelf_after_unlink = repo.get_shelf(shelf_id)
+    assert shelf_after_unlink is not None and shelf_after_unlink.tag_id is None
+
+    # Delete the shelf -> clears shelf mode and unassigns Pax Pamir
+    r_del_shelf = client.post(f"/shelves/{shelf_id}/delete", follow_redirects=False)
+    assert r_del_shelf.status_code == 303
+    assert repo.get_shelf(shelf_id) is None
+    assert repo.get_shelf_mode("owner") is None
+    pax_after = repo.get_game(pax_id)
+    assert pax_after is not None and pax_after.shelf_id is None
+
+
+def test_versioned_static_assets_and_inline_player_fallback(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # HTML pages include content-hashed ?v= query strings for CSS and JS
+    r_play_page = client.get("/plays/new")
+    assert r_play_page.status_code == 200
+    css_match = re.search(r'/static/style\.css\?v=([0-9a-f]{12})', r_play_page.text)
+    js_match = re.search(r'/static/app\.js\?v=([0-9a-f]{12})', r_play_page.text)
+    assert css_match is not None
+    assert js_match is not None
+    assert 'name="inline_player_name"' in r_play_page.text
+    assert "data-inline-player-status" in r_play_page.text
+
+    # Versioned static asset gets immutable caching; unversioned gets no-cache
+    r_js_ver = client.get(f"/static/app.js?v={js_match.group(1)}")
+    assert r_js_ver.status_code == 200
+    assert "immutable" in r_js_ver.headers.get("cache-control", "")
+
+    r_js_plain = client.get("/static/app.js")
+    assert r_js_plain.status_code == 200
+    assert r_js_plain.headers.get("cache-control") == "no-cache"
+
+    # Submitting /plays/new with inline_player_name creates & includes the player
+    r_new_play = client.post(
+        "/plays/new",
+        data={
+            "source_mode": "adhoc",
+            "name": "Harmonies",
+            "inline_player_name": "Sam",
+            "action": "stage",
+        },
+        follow_redirects=False,
+    )
+    assert r_new_play.status_code == 303
+    sid1 = r_new_play.headers["location"].split("/")[-1]
+    sess1 = repo.get_session(sid1)
+    assert sess1 is not None
+    assert [p.name for p in sess1.players] == ["Sam"]
+
+    # Submitting /games/{id}/sessions with inline_player_name creates & includes the player
+    r_game = client.post("/games/new", data={"name": "Cascadia"}, follow_redirects=False)
+    assert r_game.status_code == 303
+    game_id = r_game.headers["location"].split("/")[-1]
+
+    r_game_sess = client.post(
+        f"/games/{game_id}/sessions",
+        data={"inline_player_name": "Alex", "action": "stage"},
+        follow_redirects=False,
+    )
+    assert r_game_sess.status_code == 303
+    sid2 = r_game_sess.headers["location"].split("/")[-1]
+    sess2 = repo.get_session(sid2)
+    assert sess2 is not None
+    assert [p.name for p in sess2.players] == ["Alex"]
+
+
+def test_table_start_location_and_session_player_checkboxes(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.post("/tags/tblloc01/location", data={"location": "X"}).status_code == 401
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Register START_TIMER with a location and END_TIMER (which ignores location)
+    r_start_reg = client.post(
+        "/register/tblloc01/action",
+        data={"action_type": "START_TIMER", "location": "Basement Table"},
+        follow_redirects=False,
+    )
+    assert r_start_reg.status_code == 303
+    assert r_start_reg.headers["location"] == "/view/action/START_TIMER?location=Basement+Table"
+
+    r_action_view = client.get(r_start_reg.headers["location"])
+    assert r_action_view.status_code == 200
+    assert "Basement Table" in r_action_view.text
+
+    r_end_reg = client.post(
+        "/register/tblend09/action",
+        data={"action_type": "END_TIMER", "location": "Ignored Location"},
+        follow_redirects=False,
+    )
+    assert r_end_reg.status_code == 303
+    assert r_end_reg.headers["location"] == "/view/action/END_TIMER"
+    assert repo.get_tag("tblend09").location is None  # type: ignore[union-attr]
+
+    r_prov = client.get("/admin/provision")
+    assert "START_TIMER · Basement Table" in r_prov.text
+    assert "Edit Location (Basement Table)" in r_prov.text
+
+    # Edit existing START_TIMER tag location inline on /admin/provision
+    assert (
+        client.post("/tags/tblend09/location", data={"location": "Nope"}).status_code == 400
+    )
+    assert (
+        client.post("/tags/zzzz9999/location", data={"location": "Nope"}).status_code == 404
+    )
+    r_upd_loc = client.post(
+        "/tags/tblloc01/location",
+        data={"location": "Upstairs Table", "next": "/admin/provision"},
+        follow_redirects=False,
+    )
+    assert r_upd_loc.status_code == 303
+    assert r_upd_loc.headers["location"].startswith("/admin/provision?notice=")
+    assert repo.get_tag("tblloc01").location == "Upstairs Table"  # type: ignore[union-attr]
+    r_prov_upd = client.get("/admin/provision")
+    assert "START_TIMER · Upstairs Table" in r_prov_upd.text
+    assert "Edit Location (Upstairs Table)" in r_prov_upd.text
+
+    # Clearing location resets it to None
+    r_clear_loc = client.post(
+        "/tags/tblloc01/location",
+        data={"location": "   ", "next": "/admin/provision"},
+        follow_redirects=False,
+    )
+    assert r_clear_loc.status_code == 303
+    assert repo.get_tag("tblloc01").location is None  # type: ignore[union-attr]
+    assert "Set Play Location" in client.get("/admin/provision").text
+
+    # Restore Basement Table for remaining routing checks
+    client.post("/tags/tblloc01/location", data={"location": "Basement Table"})
+
+    # Tapping START_TIMER with no session pre-fills /plays/new location
+    r_no_sess = client.get("/t/tblloc01", follow_redirects=False)
+    assert r_no_sess.status_code == 303
+    assert (
+        r_no_sess.headers["location"] == "/plays/new?prompt=start_timer&location=Basement+Table"
+    )
+    r_new_play = client.get(r_no_sess.headers["location"])
+    assert r_new_play.status_code == 200
+    assert 'value="Basement Table"' in r_new_play.text
+
+    # Create players and stage a game with default location "Home"
+    p1 = client.post("/api/players", json={"name": "Dan", "is_default": True}).json()["player"]
+    p2 = client.post("/api/players", json={"name": "Alex", "is_default": False}).json()["player"]
+
+    r_stage = client.post(
+        "/plays/new",
+        data={
+            "source_mode": "adhoc",
+            "name": "Root",
+            "player_ids": [p1["player_id"]],
+            "location": "Home",
+            "action": "stage",
+        },
+        follow_redirects=False,
+    )
+    assert r_stage.status_code == 303
+    sid = r_stage.headers["location"].split("/")[-1]
+    assert repo.get_session(sid).location == "Home"  # type: ignore[union-attr]
+
+    # Tap table start tag -> starts timer AND overrides play location
+    r_tap_start = client.get("/t/tblloc01", follow_redirects=False)
+    assert r_tap_start.status_code == 303
+    assert r_tap_start.headers["location"] == f"/sessions/{sid}?event=started"
+    started = repo.get_session(sid)
+    assert started is not None
+    assert started.status == "RUNNING"
+    assert started.location == "Basement Table"
+
+    # Timer page uses checkbox chips + single inline add field (not + Add Saved / + Guest)
+    r_sess_page = client.get(f"/sessions/{sid}")
+    assert r_sess_page.status_code == 200
+    assert "Basement Table" in r_sess_page.text
+    assert 'data-player-chip-container' in r_sess_page.text
+    assert 'data-inline-add-player' in r_sess_page.text
+    assert f'data-session-players-url="/api/sessions/{sid}/players"' in r_sess_page.text
+    assert "+ Add Saved" not in r_sess_page.text
+    assert "+ Guest" not in r_sess_page.text
+
+    # Live JSON checkbox update adds Alex and keeps Dan
+    r_api_players = client.post(
+        f"/api/sessions/{sid}/players",
+        json={"player_ids": [p1["player_id"], p2["player_id"]], "keep_guest_source_ids": []},
+    )
+    assert r_api_players.status_code == 200
+    assert [p["name"] for p in r_api_players.json()["session"]["players"]] == ["Dan", "Alex"]
+
+    # HTML form fallback toggles off Alex and inline-adds Sam
+    r_form_players = client.post(
+        f"/sessions/{sid}/players",
+        data={"player_ids": [p1["player_id"]], "inline_player_name": "Sam"},
+        follow_redirects=False,
+    )
+    assert r_form_players.status_code == 303
+    assert r_form_players.headers["location"] == f"/sessions/{sid}"
+    updated = repo.get_session(sid)
+    assert updated is not None
+    assert [p.name for p in updated.players] == ["Dan", "Sam"]
+
+    # JSON /api/table/start?location=... also updates location on running session
+    r_api_start = client.post(
+        "/api/table/start?location=Patio+Table",
+        headers={"Authorization": "Bearer test-secret-token"},
+    )
+    assert r_api_start.status_code == 200
+    assert r_api_start.json()["session"]["location"] == "Patio Table"
+
+
+def test_scoring_mode_radio_buttons_across_forms(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # All create forms render radio buttons instead of checkboxes
+    for path in ("/register/scor0001", "/games/new", "/plays/new"):
+        html = client.get(path).text
+        assert 'type="radio" name="scoring_mode" value="highest"' in html
+        assert 'type="radio" name="scoring_mode" value="lowest"' in html
+        assert 'type="radio" name="scoring_mode" value="no_points"' in html
+        assert 'name="highest_wins"' not in html
+        assert 'name="no_points"' not in html
+
+    # Invalid scoring_mode is rejected with 400
+    assert (
+        client.post(
+            "/games/new",
+            data={"name": "Bad Mode", "scoring_mode": "invalid"},
+        ).status_code
+        == 400
+    )
+
+    # Create game with lowest score wins
+    r_low = client.post(
+        "/games/new",
+        data={"name": "Golf", "scoring_mode": "lowest"},
+        follow_redirects=False,
+    )
+    assert r_low.status_code == 303
+    low_id = r_low.headers["location"].split("/")[-1]
+    low_game = repo.get_game(low_id)
+    assert low_game is not None
+    assert low_game.highest_wins is False
+    assert low_game.no_points is False
+    low_html = client.get(f"/games/{low_id}").text
+    assert 'value="lowest" checked' in low_html
+
+    # Edit game to win/loss only (no_points)
+    r_edit = client.post(
+        f"/games/{low_id}/edit",
+        data={"name": "Golf Co-op", "scoring_mode": "no_points"},
+        follow_redirects=False,
+    )
+    assert r_edit.status_code == 303
+    edited = repo.get_game(low_id)
+    assert edited is not None
+    assert edited.highest_wins is False
+    assert edited.no_points is True
+    assert 'value="no_points" checked' in client.get(f"/games/{low_id}").text
+
+    # Register tag with scoring_mode=highest and ad-hoc play with scoring_mode=lowest
+    r_reg = client.post(
+        "/register/scor0002/game",
+        data={"name": "Cascadia", "scoring_mode": "highest"},
+        follow_redirects=False,
+    )
+    reg_game = repo.get_game(r_reg.headers["location"].split("/")[-1])
+    assert reg_game is not None
+    assert reg_game.highest_wins is True and reg_game.no_points is False
+
+    r_play = client.post(
+        "/plays/new",
+        data={
+            "source_mode": "adhoc",
+            "name": "Hearts",
+            "scoring_mode": "lowest",
+            "action": "stage",
+        },
+        follow_redirects=False,
+    )
+    play_sess = repo.get_session(r_play.headers["location"].split("/")[-1])
+    assert play_sess is not None
+    assert play_sess.highest_wins is False and play_sess.no_points is False
+
+
+def test_admin_generate_csv_downloads_unique_tags_without_persisting(
+    repo: NfcRepository,
+) -> None:
+    client = _make_client(repo)
+    assert client.post("/admin/provision/generate.csv", data={"count": "5"}).status_code == 401
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Existing tag must not collide with generated batch
+    assert (
+        client.post(
+            "/register/taken001/action",
+            data={"action_type": "END_TIMER"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+
+    assert 'action="/admin/provision/generate.csv"' in client.get("/admin/provision").text
+    assert client.post("/admin/provision/generate.csv", data={"count": "0"}).status_code == 400
+    assert client.post("/admin/provision/generate.csv", data={"count": "501"}).status_code == 400
+
+    r_csv = client.post("/admin/provision/generate.csv", data={"count": "10"})
+    assert r_csv.status_code == 200
+    assert r_csv.headers["content-type"].startswith("text/csv")
+    assert 'filename="nfc-tags-new-10.csv"' in r_csv.headers["content-disposition"]
+
+    lines = r_csv.text.strip().splitlines()
+    assert lines[0] == "tag_id,url"
+    assert len(lines) == 11
+    seen_ids: set[str] = set()
+    for row in lines[1:]:
+        tag_id, url = row.split(",")
+        assert len(tag_id) == 8
+        assert tag_id != "taken001"
+        assert tag_id not in seen_ids
+        assert url == f"https://nfc.dangorman.io/t/{tag_id}"
+        seen_ids.add(tag_id)
+
+    # Generating CSV does not pre-write unregistered tags to DynamoDB
+    assert [t.tag_id for t in repo.list_tags()] == ["taken001"]

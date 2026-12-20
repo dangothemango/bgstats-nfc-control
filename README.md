@@ -154,6 +154,39 @@ aws ssm put-parameter \
   --name /bgstats-nfc/google-service-account-json \
   --type SecureString \
   --value file://service-account.json
+
+# Optional (Discord Bot play start/end notifications — edits start message in place with scores & length)
+# Required bot channel permissions: Send Messages, Embed Links
+aws ssm put-parameter \
+  --region us-east-1 \
+  --name /bgstats-nfc/discord-bot-token \
+  --type SecureString \
+  --value "<YOUR_DISCORD_BOT_TOKEN>"
+
+aws ssm put-parameter \
+  --region us-east-1 \
+  --name /bgstats-nfc/discord-channel-id \
+  --type String \
+  --value "<YOUR_DISCORD_CHANNEL_ID>"
+
+# Optional (auto-include Twitch stream link on play start when live)
+aws ssm put-parameter \
+  --region us-east-1 \
+  --name /bgstats-nfc/twitch-channel \
+  --type String \
+  --value "<YOUR_TWITCH_CHANNEL_NAME>"
+
+aws ssm put-parameter \
+  --region us-east-1 \
+  --name /bgstats-nfc/twitch-client-id \
+  --type SecureString \
+  --value "<YOUR_TWITCH_CLIENT_ID>"
+
+aws ssm put-parameter \
+  --region us-east-1 \
+  --name /bgstats-nfc/twitch-client-secret \
+  --type SecureString \
+  --value "<YOUR_TWITCH_CLIENT_SECRET>"
 ```
 
 *(Note: Google Sheets sync gracefully skips until both `google-sheet-id` and `google-service-account-json` are populated.)*

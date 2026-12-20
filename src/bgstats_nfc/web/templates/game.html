@@ -1,6 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
 
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Notice:</strong> {{ notice }}
+</section>
+{% endif %}
+
 <section class="card">
   <div class="pill-row">
     {% if game.shelf_name %}
@@ -57,9 +63,12 @@
       {% endif %}
     </div>
 
-    <div class="inline-add-row" data-inline-add-player>
-      <input type="text" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
-      <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+    <div class="stack" style="gap: 6px;" data-inline-add-player>
+      <div class="inline-add-row">
+        <input type="text" name="inline_player_name" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
+        <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+      </div>
+      <p class="small muted" data-inline-player-status hidden style="margin: 0;"></p>
     </div>
 
     <div>
@@ -144,16 +153,50 @@
         <label for="edit-bgg-id">BGG Game ID</label>
         <input id="edit-bgg-id" name="bgg_id" type="number" inputmode="numeric" value="{{ game.bgg_id if game.bgg_id else '' }}" placeholder="e.g. 295947">
       </div>
-      <label class="checkbox-row">
-        <input type="checkbox" name="highest_wins" value="true" {% if game.highest_wins %}checked{% endif %}>
-        <span>Highest score wins</span>
-      </label>
-      <label class="checkbox-row">
-        <input type="checkbox" name="no_points" value="true" {% if game.no_points %}checked{% endif %}>
-        <span>Win/loss only (no numeric points)</span>
-      </label>
+      <div>
+        <label style="margin-bottom: 4px;">Scoring</label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="highest" {% if not game.no_points and game.highest_wins %}checked{% endif %}>
+          <span>Highest score wins</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="lowest" {% if not game.no_points and not game.highest_wins %}checked{% endif %}>
+          <span>Lowest score wins</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="no_points" {% if game.no_points %}checked{% endif %}>
+          <span>Win/loss only (no numeric points)</span>
+        </label>
+      </div>
       <button type="submit" class="btn btn-primary btn-block">Save Changes</button>
     </form>
+  </details>
+</section>
+
+<section class="card">
+  <details>
+    <summary>{% if game.tag_id %}Remove Game / Unlink Tag{% else %}Remove Game{% endif %}</summary>
+    <div class="stack" style="margin-top: 12px;">
+      {% if game.tag_id %}
+      <form
+        method="post"
+        action="/tags/{{ game.tag_id }}/delete"
+        class="stack"
+        data-confirm="Unlink NFC tag {{ game.tag_id }} from {{ game.name }}? The game stays in your library and the tag can be re-registered on next tap."
+      >
+        <input type="hidden" name="next" value="/games/{{ game.game_id }}">
+        <button type="submit" class="btn btn-secondary btn-block">Unlink NFC Tag ({{ game.tag_id }})</button>
+      </form>
+      {% endif %}
+      <form
+        method="post"
+        action="/games/{{ game.game_id }}/delete"
+        class="stack"
+        data-confirm="Remove {{ game.name }} from your library{% if game.tag_id %} and unregister tag {{ game.tag_id }}{% endif %}? Past play history will still be kept."
+      >
+        <button type="submit" class="btn btn-danger btn-block">Remove Game</button>
+      </form>
+    </div>
   </details>
 </section>
 

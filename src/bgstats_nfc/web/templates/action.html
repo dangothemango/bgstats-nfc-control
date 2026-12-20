@@ -5,11 +5,14 @@
   <div class="pill-row">
     <span class="pill pill-accent">Table Action</span>
     <span class="pill mono">{{ action_type }}</span>
+    {% if location %}
+    <span class="pill">{{ location }}</span>
+    {% endif %}
   </div>
   <h1>Table Action Tag Registered</h1>
   {% if action_type == "START_TIMER" %}
   <p class="muted">
-    This sticker is bound to <strong>Table Start Timer</strong>. Stage any game first (or tap this sticker directly to pick a game), then tap it on your table to start or resume the timer.
+    This sticker is bound to <strong>Table Start Timer</strong>.{% if location %} Tapping it sets the play location to <strong>{{ location }}</strong>.{% endif %} Stage any game first (or tap this sticker directly to pick a game), then tap it on your table to start or resume the timer.
   </p>
   {% elif action_type == "END_TIMER" %}
   <p class="muted">

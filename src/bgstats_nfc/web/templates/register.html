@@ -70,14 +70,21 @@
         </select>
       </div>
       {% endif %}
-      <label class="checkbox-row">
-        <input id="game-highest-wins" type="checkbox" name="highest_wins" value="true" checked>
-        <span>Highest score wins</span>
-      </label>
-      <label class="checkbox-row">
-        <input id="game-no-points" type="checkbox" name="no_points" value="true">
-        <span>Win/loss only (no numeric points)</span>
-      </label>
+      <div>
+        <label style="margin-bottom: 4px;">Scoring</label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="highest" checked>
+          <span>Highest score wins</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="lowest">
+          <span>Lowest score wins</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="radio" name="scoring_mode" value="no_points">
+          <span>Win/loss only (no numeric points)</span>
+        </label>
+      </div>
       <button type="submit" class="btn btn-primary btn-block">Save Game Tag</button>
     </form>
   </div>
@@ -119,6 +126,10 @@
           <option value="START_TIMER">Table Start Timer</option>
           <option value="END_TIMER">Table End Timer &amp; Scorecard</option>
         </select>
+      </div>
+      <div id="action-location-wrap">
+        <label for="action-location">Play Location (optional)</label>
+        <input id="action-location" name="location" type="text" placeholder="e.g. Game Room, Dining Table" autocomplete="off">
       </div>
       <p class="small muted">Stick these on two spots at your game table to start/resume your staged play timer and stop directly into the Scorecard.</p>
       <button type="submit" class="btn btn-primary btn-block">Save Action Tag</button>

@@ -7,6 +7,7 @@ import os
 
 import boto3
 import uvicorn
+from dotenv import load_dotenv
 from moto import mock_aws
 
 from bgstats_nfc.config import Settings
@@ -79,6 +80,7 @@ def seed_sample_data(repo: NfcRepository) -> None:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Run local bgstats-nfc-control dev server.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -109,6 +111,25 @@ def main() -> None:
 
         app = create_app(settings=settings, repo=repo)
         print("\n=== BG Stats NFC Control (Local Dev Server) ===")
+        if settings.discord_bot_token and settings.discord_channel_id:
+            print(f"Discord Bot : configured (channel {settings.discord_channel_id})")
+        else:
+            print("Discord Bot : not configured")
+        if (
+            settings.twitch_channel
+            and settings.twitch_client_id
+            and settings.twitch_client_secret
+        ):
+            print(f"Twitch Live : configured ({settings.twitch_channel})")
+        else:
+            print("Twitch Live : not configured")
+        if settings.bgg_api_token or os.getenv("BGG_API_TOKEN"):
+            print("BGG API     : configured")
+        else:
+            print(
+                "BGG API     : not configured "
+                "(add BGG_API_TOKEN to .env for cover art thumbnails & BGG search)"
+            )
         if not args.no_auth:
             print(
                 f"Pair browser first: http://{args.host}:{args.port}/auth/setup?token={args.token}"

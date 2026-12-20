@@ -66,14 +66,21 @@
           <input id="game-bgg-id" name="bgg_id" type="number" inputmode="numeric" placeholder="e.g. 230802">
         </div>
 
-        <label class="checkbox-row">
-          <input id="game-highest-wins" type="checkbox" name="highest_wins" value="true" checked>
-          <span>Highest score wins</span>
-        </label>
-        <label class="checkbox-row">
-          <input id="game-no-points" type="checkbox" name="no_points" value="true">
-          <span>Win/loss only (no numeric points)</span>
-        </label>
+        <div>
+          <label style="margin-bottom: 4px;">Scoring</label>
+          <label class="checkbox-row">
+            <input type="radio" name="scoring_mode" value="highest" checked>
+            <span>Highest score wins</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="radio" name="scoring_mode" value="lowest">
+            <span>Lowest score wins</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="radio" name="scoring_mode" value="no_points">
+            <span>Win/loss only (no numeric points)</span>
+          </label>
+        </div>
 
         <label class="checkbox-row">
           <input id="adhoc-add-to-library" type="checkbox" name="add_to_library" value="true">
@@ -129,9 +136,12 @@
       {% endif %}
     </div>
 
-    <div class="inline-add-row" data-inline-add-player>
-      <input type="text" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
-      <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+    <div class="stack" style="gap: 6px;" data-inline-add-player>
+      <div class="inline-add-row">
+        <input type="text" name="inline_player_name" placeholder="Quick add player name..." autocomplete="off" data-inline-player-input>
+        <button type="button" class="btn btn-secondary btn-sm" data-inline-player-btn>+ Add</button>
+      </div>
+      <p class="small muted" data-inline-player-status hidden style="margin: 0;"></p>
     </div>
 
     <div>
