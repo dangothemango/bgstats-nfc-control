@@ -10,6 +10,7 @@ from bgstats_nfc.services.bgg import (
     BggClient,
     parse_bgg_search_xml,
     parse_bgg_thing_artwork_xml,
+    parse_bgg_thing_details_xml,
 )
 
 
@@ -239,3 +240,124 @@ def test_bgg_client_get_game_artwork_fetches_caches_and_handles_errors() -> None
         is None
     )
     assert BggClient(fetcher=lambda _u, _h, _t: b"<items><bad").get_game_artwork(295947) is None
+
+
+def test_parse_bgg_thing_details_xml() -> None:
+    coop_desc = "Save the world together &amp; stop four deadly diseases. " + ("word " * 120)
+    coop_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+    <items>
+      <item type="boardgame" id="30549">
+        <thumbnail>https://cf.geekdo-images.com/thumb/pandemic.jpg</thumbnail>
+        <image>https://cf.geekdo-images.com/original/pandemic.jpg</image>
+        <name type="primary" value="Pandemic"/>
+        <name type="alternate" value="Pandemie"/>
+        <yearpublished value="2008"/>
+        <minplayers value="2"/>
+        <maxplayers value="4"/>
+        <description>{coop_desc}</description>
+        <link type="boardgamecategory" id="1084" value="Medical"/>
+        <link type="boardgamecategory" id="1084" value="medical"/>
+        <link type="boardgamemechanic" id="2023" value="Cooperative Game"/>
+        <link type="boardgamemechanic" id="2040" value="Hand Management"/>
+      </item>
+    </items>
+    """.encode()
+
+    details = parse_bgg_thing_details_xml(coop_xml, bgg_id=30549)
+    assert details is not None
+    assert details.bgg_id == 30549
+    assert details.name == "Pandemic"
+    assert details.year_published == 2008
+    assert details.min_players == 2
+    assert details.max_players == 4
+    assert details.is_cooperative is True
+    assert details.categories == ["Medical"]
+    assert details.mechanics == ["Cooperative Game", "Hand Management"]
+    assert details.description.startswith("Save the world together & stop four deadly diseases.")
+    assert len(details.description) <= 500
+    assert details.description.endswith("...")
+    assert details.image_url == "https://cf.geekdo-images.com/original/pandemic.jpg"
+
+    comp_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+    <items>
+      <item type="boardgame" id="295947">
+        <name type="primary" value="Cascadia"/>
+        <yearpublished value="2021"/>
+        <minplayers value="1"/>
+        <maxplayers value="4"/>
+        <description>A puzzly tile-laying game.</description>
+        <link type="boardgamecategory" id="1089" value="Animals"/>
+        <link type="boardgamemechanic" id="2002" value="Tile Placement"/>
+      </item>
+    </items>
+    """
+    comp = parse_bgg_thing_details_xml(comp_xml, bgg_id=295947)
+    assert comp is not None
+    assert comp.is_cooperative is False
+    assert comp.categories == ["Animals"]
+    assert comp.mechanics == ["Tile Placement"]
+    assert comp.description == "A puzzly tile-laying game."
+    assert parse_bgg_thing_details_xml(b"<items/>", bgg_id=295947) is None
+
+
+def test_bgg_client_get_and_resolve_game_details() -> None:
+    calls: list[str] = []
+    now = 100.0
+
+    def _clock() -> float:
+        return now
+
+    def _fetcher(url: str, _headers: dict[str, str], _timeout: float) -> bytes:
+        calls.append(url)
+        if "xmlapi2/search" in url:
+            return b"""<?xml version="1.0" encoding="utf-8"?>
+            <items>
+              <item type="boardgameexpansion" id="999">
+                <name type="primary" value="Pandemic: On the Brink"/>
+              </item>
+              <item type="boardgame" id="30549">
+                <name type="primary" value="Pandemic"/>
+              </item>
+            </items>
+            """
+        if "id=30549" in url:
+            return b"""<?xml version="1.0" encoding="utf-8"?>
+            <items>
+              <item type="boardgame" id="30549">
+                <name type="primary" value="Pandemic"/>
+                <description>Work together to cure four diseases.</description>
+                <link type="boardgamemechanic" id="2023" value="Cooperative Game"/>
+              </item>
+            </items>
+            """
+        return b"<items/>"
+
+    client = BggClient(fetcher=_fetcher, cache_ttl_seconds=300, clock=_clock)
+
+    # Resolve by explicit bgg_id (no search call) + TTL cache
+    d1 = client.resolve_game_details(bgg_id=30549, game_name="Wrong Name")
+    assert d1 is not None
+    assert d1.name == "Pandemic"
+    assert d1.is_cooperative is True
+    assert len(calls) == 1
+    assert "xmlapi2/thing?id=30549" in calls[0]
+
+    now = 200.0
+    d2 = client.get_game_details(30549)
+    assert d2 == d1
+    assert len(calls) == 1
+
+    # Resolve by name when bgg_id is None (prefers exact boardgame match)
+    calls.clear()
+    d3 = client.resolve_game_details(bgg_id=None, game_name="pandemic")
+    assert d3 is not None
+    assert d3.bgg_id == 30549
+    assert len(calls) == 1  # search called; thing served from cache
+    assert "xmlapi2/search" in calls[0]
+
+    # Errors return None cleanly
+    err_client = BggClient(
+        fetcher=lambda _u, _h, _t: (_ for _ in ()).throw(urllib.error.URLError("offline"))
+    )
+    assert err_client.get_game_details(30549) is None
+    assert err_client.resolve_game_details(bgg_id=None, game_name="Pandemic") is None

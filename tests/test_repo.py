@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-from bgstats_nfc.models import GameRecord, ShelfModeState, ShelfRecord, TagRecord, normalize_tag_id
+from bgstats_nfc.models import (
+    GameRecord,
+    PlaySession,
+    ShelfModeState,
+    ShelfRecord,
+    StreamTitleStyleGuide,
+    SuggestedStreamTitle,
+    TagRecord,
+    normalize_tag_id,
+)
 from bgstats_nfc.repo import MAX_COLLISION_RETRIES, NfcRepository
 
 
@@ -195,3 +204,159 @@ def test_delete_tag_game_and_shelf(repo: NfcRepository) -> None:
     deleted_shelf = repo.delete_shelf(shelf.shelf_id)
     assert deleted_shelf is not None and deleted_shelf.shelf_id == shelf.shelf_id
     assert repo.get_shelf(shelf.shelf_id) is None
+
+
+def test_style_guide_round_trip_and_recent_ai_titles(repo: NfcRepository) -> None:
+    assert repo.get_style_guide() is None
+
+    saved = repo.put_style_guide(
+        StreamTitleStyleGuide(
+            voice_rules="Short and punchy.",
+            example_titles=["Board Game Night | !bgg"],
+            avoid_phrases=["Epic", "Chaos"],
+            use_twitch_history=True,
+            avoid_recent_ai_repeats=True,
+        )
+    )
+    loaded = repo.get_style_guide()
+    assert loaded is not None
+    assert loaded.voice_rules == "Short and punchy."
+    assert loaded.example_titles == ["Board Game Night | !bgg"]
+    assert loaded.avoid_phrases == ["Epic", "Chaos"]
+    assert loaded.use_twitch_history is True
+    assert loaded.avoid_recent_ai_repeats is True
+    assert loaded.updated_at == saved.updated_at
+
+    # Deduplicates AI titles across sessions, newest first
+    repo.put_session(
+        PlaySession(
+            session_id="s1",
+            game_name="Cascadia",
+            source_game_id="src-1",
+            suggested_stream_titles=[
+                SuggestedStreamTitle(title="First AI Title"),
+                SuggestedStreamTitle(title="Duplicate AI Title"),
+            ],
+            created_at="2026-12-01T00:00:00+00:00",
+        )
+    )
+    repo.put_session(
+        PlaySession(
+            session_id="s2",
+            game_name="Azul",
+            source_game_id="src-2",
+            suggested_stream_titles=[
+                SuggestedStreamTitle(title="duplicate ai title"),
+                SuggestedStreamTitle(title="Newest AI Title"),
+            ],
+            created_at="2026-12-02T00:00:00+00:00",
+        )
+    )
+    assert repo.list_recent_ai_titles(limit=10) == [
+        "duplicate ai title",
+        "Newest AI Title",
+        "First AI Title",
+    ]
+    assert repo.list_recent_ai_titles(limit=2) == [
+        "duplicate ai title",
+        "Newest AI Title",
+    ]
+
+
+def test_set_session_suggested_titles_is_atomic(repo: NfcRepository) -> None:
+    assert (
+        repo.set_session_suggested_titles(
+            "missing",
+            [SuggestedStreamTitle(provider="Gemini", title="Ghost")],
+        )
+        is None
+    )
+
+    repo.put_session(
+        PlaySession(
+            session_id="s-atomic",
+            game_name="Cascadia",
+            source_game_id="src-atomic",
+            status="COMPLETED",
+            duration_min=45,
+        )
+    )
+    updated = repo.set_session_suggested_titles(
+        "s-atomic",
+        [SuggestedStreamTitle(provider="Gemini", title="Cozy Tiles | !bgg")],
+    )
+    assert updated is not None
+    assert updated.status == "COMPLETED"
+    assert updated.duration_min == 45
+    assert updated.suggested_stream_titles == [
+        SuggestedStreamTitle(provider="Gemini", title="Cozy Tiles | !bgg"),
+    ]
+
+
+def test_game_recent_titles_rolling_cap_and_adhoc_fallback(repo: NfcRepository) -> None:
+    assert repo.append_game_recent_titles("missing-game", ["Ghost"]) is None
+
+    repo.put_game(
+        GameRecord(
+            game_id="gm-hist",
+            name="Cascadia",
+            source_game_id="src-hist",
+            shelf_id="sh-1",
+            play_count=7,
+        )
+    )
+    # Seed 8 titles, then prepend 5 more (with 1 case-insensitive duplicate) -> capped at 10
+    initial = [f"Old Title {i}" for i in range(1, 9)]
+    repo.append_game_recent_titles("gm-hist", initial, max_items=10)
+    updated = repo.append_game_recent_titles(
+        "gm-hist",
+        ["New A", "old title 1", "New B", "New C", "New D"],
+        max_items=10,
+    )
+    assert updated is not None
+    assert updated.shelf_id == "sh-1"
+    assert updated.play_count == 7
+    assert updated.recent_stream_titles == [
+        "New A",
+        "old title 1",
+        "New B",
+        "New C",
+        "New D",
+        "Old Title 2",
+        "Old Title 3",
+        "Old Title 4",
+        "Old Title 5",
+        "Old Title 6",
+    ]
+    assert repo.list_game_recent_titles(game_id="gm-hist", game_name="Cascadia", limit=10) == (
+        updated.recent_stream_titles
+    )
+
+    # Ad-hoc fallback matches sessions by game_name (case-insensitive)
+    repo.put_session(
+        PlaySession(
+            session_id="s-adhoc-1",
+            game_name="Wingspan",
+            source_game_id="bgg-266192",
+            suggested_stream_titles=[
+                SuggestedStreamTitle(provider="Gemini", title="Birb Engine Night"),
+            ],
+            created_at="2026-12-01T00:00:00+00:00",
+        )
+    )
+    repo.put_session(
+        PlaySession(
+            session_id="s-adhoc-2",
+            game_name="wingspan",
+            source_game_id="bgg-266192",
+            suggested_stream_titles=[
+                SuggestedStreamTitle(title="Feathers & Eggs"),
+                SuggestedStreamTitle(title="birb engine night"),
+            ],
+            created_at="2026-12-02T00:00:00+00:00",
+        )
+    )
+    assert repo.list_game_recent_titles(game_id=None, game_name="Wingspan", limit=10) == [
+        "Feathers & Eggs",
+        "birb engine night",
+    ]

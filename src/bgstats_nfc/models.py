@@ -63,6 +63,7 @@ class GameRecord(BaseModel):
     source_game_id: str
     play_count: int = 0
     last_played_at: str | None = None
+    recent_stream_titles: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -123,6 +124,33 @@ class SessionPlayer(BaseModel):
     team: str | None = None
 
 
+class SuggestedStreamTitle(BaseModel):
+    """Single AI-generated stream title candidate."""
+
+    provider: str = ""
+    title: str
+
+
+class StreamTitleStyleGuide(BaseModel):
+    """Curated human-maintained style anchor for AI stream title generation."""
+
+    voice_rules: str = ""
+    example_titles: list[str] = Field(default_factory=list)
+    avoid_phrases: list[str] = Field(default_factory=list)
+    use_twitch_history: bool = False
+    avoid_recent_ai_repeats: bool = True
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class StyleGuideRefinement(BaseModel):
+    """Structured style guide update returned by the AI assistant."""
+
+    voice_rules: str = ""
+    example_titles: list[str] = Field(default_factory=list)
+    avoid_phrases: list[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 class PlaySession(BaseModel):
     """Represents a staged, running, paused, scoring, or completed game play session."""
 
@@ -152,6 +180,7 @@ class PlaySession(BaseModel):
     discord_message_id: str | None = None
     discord_start_posted_at: str | None = None
     discord_end_posted_at: str | None = None
+    suggested_stream_titles: list[SuggestedStreamTitle] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

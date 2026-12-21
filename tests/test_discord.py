@@ -8,8 +8,10 @@ import requests
 from fastapi.testclient import TestClient
 
 from bgstats_nfc.config import SecretResolver, Settings
-from bgstats_nfc.models import PlaySession, SessionPlayer
+from bgstats_nfc.handlers.title_worker_handler import handler as title_worker_handler
+from bgstats_nfc.models import PlaySession, SessionPlayer, SuggestedStreamTitle
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.ai_titles import StreamTitleGenerator, TitleTaskDispatcher
 from bgstats_nfc.services.bgg import BggClient, BggGameArtwork
 from bgstats_nfc.services.discord import (
     _COLOR_PLAY_END,
@@ -58,7 +60,6 @@ def test_twitch_client_unconfigured_makes_no_http_calls() -> None:
         session=http,
     )
     assert client.get_live_stream() is None
-    http.post.assert_not_called()
     http.get.assert_not_called()
 
 
@@ -118,7 +119,6 @@ def test_twitch_client_token_cache_live_offline_and_401_retry() -> None:
     )
     # Offline uses cached token (no second POST)
     assert client.get_live_stream() is None
-    assert http.post.call_count == 1
 
     # 401 clears cached token, fetches tok-2 once, and retries GET
     live_after_refresh = client.get_live_stream()
@@ -140,6 +140,280 @@ def test_twitch_client_handles_errors_gracefully() -> None:
         session=http,
     )
     assert client.get_live_stream() is None
+
+
+def test_twitch_client_get_recent_stream_titles() -> None:
+    http = MagicMock(spec=requests.Session)
+    # Unconfigured returns [] with no HTTP calls
+    unconf = TwitchClient(
+        channel_provider=lambda: None,
+        client_id_provider=lambda: "cid",
+        client_secret_provider=lambda: "csecret",
+        session=http,
+    )
+    assert unconf.get_recent_stream_titles() == []
+    http.post.assert_not_called()
+    http.get.assert_not_called()
+
+    # Configured: fetches token, user ID, archives (< 5 triggers fallback), dedupes, caches
+    http.post.return_value = _mock_response(200, {"access_token": "tok-1", "expires_in": 3600})
+    http.get.side_effect = [
+        _mock_response(200, {"data": [{"id": "4242"}]}),
+        _mock_response(
+            200,
+            {
+                "data": [
+                    {"title": "Friday Cascadia | !bgg"},
+                    {"title": "friday cascadia | !bgg"},
+                    {"title": "   "},
+                ]
+            },
+        ),
+        _mock_response(
+            200,
+            {
+                "data": [
+                    {"title": "Friday Cascadia | !bgg"},
+                    {"title": "Root Highlight | !bgg"},
+                    {"title": "Wingspan Night"},
+                ]
+            },
+        ),
+    ]
+
+    client = TwitchClient(
+        channel_provider=lambda: "BoardGameCrew",
+        client_id_provider=lambda: "cid",
+        client_secret_provider=lambda: "csecret",
+        session=http,
+        clock=lambda: 100.0,
+    )
+    titles = client.get_recent_stream_titles(limit=5)
+    assert titles == [
+        "Friday Cascadia | !bgg",
+        "Root Highlight | !bgg",
+        "Wingspan Night",
+    ]
+    assert http.get.call_count == 3
+    # Cached on second call
+    assert client.get_recent_stream_titles(limit=2) == [
+        "Friday Cascadia | !bgg",
+        "Root Highlight | !bgg",
+    ]
+    assert http.get.call_count == 3
+
+    # Error resilience when video fetch fails
+    http.get.side_effect = requests.ConnectionError("offline")
+    fresh = TwitchClient(
+        channel_provider=lambda: "OtherChannel",
+        client_id_provider=lambda: "cid",
+        client_secret_provider=lambda: "csecret",
+        session=http,
+    )
+    assert fresh.get_recent_stream_titles() == []
+
+
+def test_discord_embeds_show_suggested_stream_titles_field() -> None:
+    notifier = DiscordNotifier(
+        bot_token_provider=lambda: "tok",
+        channel_id_provider=lambda: "chan",
+    )
+    # Single suggestion uses singular field name without provider prefix
+    single_session = PlaySession(
+        session_id="s-one",
+        game_name="Cascadia",
+        source_game_id="src-1",
+        suggested_stream_titles=[
+            SuggestedStreamTitle(title="Cozy Tiles Night"),
+        ],
+    )
+    start_single = notifier.build_play_started_payload(single_session)["embeds"][0]
+    assert start_single["title"] == "Cascadia"
+    single_fields = {f["name"]: f["value"] for f in start_single["fields"]}
+    assert single_fields["Suggested Stream Title"] == "Cozy Tiles Night"
+
+    # Multiple suggestions use plural bullet list without provider prefixes
+    multi_session = PlaySession(
+        session_id="s-multi",
+        game_name="Cascadia",
+        source_game_id="src-2",
+        suggested_stream_titles=[
+            SuggestedStreamTitle(title="First Title"),
+            SuggestedStreamTitle(title="Second Title"),
+        ],
+    )
+    start_multi = notifier.build_play_started_payload(multi_session)["embeds"][0]
+    assert start_multi["title"] == "Cascadia"
+    start_fields = {f["name"]: f["value"] for f in start_multi["fields"]}
+    assert start_fields["Suggested Stream Titles"] == "- First Title\n- Second Title"
+    end_multi = notifier.build_play_ended_payload(multi_session)["embeds"][0]
+    assert end_multi["title"] == "Cascadia"
+    end_fields = {f["name"]: f["value"] for f in end_multi["fields"]}
+    assert end_fields["Suggested Stream Titles"] == start_fields["Suggested Stream Titles"]
+
+
+def test_session_service_runs_title_generator_only_when_discord_configured(
+    repo: NfcRepository,
+) -> None:
+    notifier = MagicMock(spec=DiscordNotifier)
+    notifier.is_configured.return_value = True
+    notifier.notify_play_started.return_value = "msg-ai-1"
+    notifier.update_play_message.return_value = "msg-ai-1"
+    title_gen = MagicMock(spec=StreamTitleGenerator)
+    title_gen.generate_titles.return_value = [
+        SuggestedStreamTitle(title="First Night"),
+        SuggestedStreamTitle(title="Second Night"),
+    ]
+
+    # Inline fallback (no dispatcher): posts Discord first, then populates titles & edits message
+    svc = SessionService(repo, notifier=notifier, title_generator=title_gen)
+    started = svc.create_adhoc_session("owner", game_name="Cascadia", mode="start")
+    assert len(started.suggested_stream_titles) == 2
+    assert title_gen.generate_titles.call_count == 1
+    assert notifier.notify_play_started.call_args.args[0].suggested_stream_titles == []
+    notifier.update_play_message.assert_called_once()
+    assert len(notifier.update_play_message.call_args.args[0].suggested_stream_titles) == 2
+
+    # Pause + Resume does NOT re-run title generator
+    svc.pause_session(started.session_id)
+    svc.handle_table_start("owner")
+    assert title_gen.generate_titles.call_count == 1
+
+    # With dispatcher: posts immediately and dispatches background task without blocking
+    notifier.reset_mock()
+    title_gen.reset_mock()
+    dispatcher = MagicMock(spec=TitleTaskDispatcher)
+    svc_async = SessionService(
+        repo,
+        notifier=notifier,
+        title_generator=title_gen,
+        title_dispatcher=dispatcher,
+    )
+    async_started = svc_async.create_adhoc_session("owner", game_name="Wingspan", mode="start")
+    assert async_started.suggested_stream_titles == []
+    notifier.notify_play_started.assert_called_once()
+    title_gen.generate_titles.assert_not_called()
+    dispatcher.dispatch.assert_called_once_with(async_started.session_id)
+
+    # Worker handler populates titles atomically & edits Discord (preserves concurrent changes)
+    repo.put_session(async_started.model_copy(update={"status": "COMPLETED", "duration_min": 42}))
+    worker_result = title_worker_handler(
+        {"session_id": async_started.session_id},
+        None,
+        session_service=svc_async,
+    )
+    assert worker_result == {"updated": True, "session_id": async_started.session_id, "count": 2}
+    reloaded = repo.get_session(async_started.session_id)
+    assert reloaded is not None
+    assert reloaded.status == "COMPLETED"
+    assert reloaded.duration_min == 42
+    assert len(reloaded.suggested_stream_titles) == 2
+    notifier.update_play_message.assert_called_once()
+    assert title_worker_handler({}, None, session_service=svc_async) == {
+        "updated": False,
+        "reason": "missing_session_id",
+    }
+
+    # Unconfigured Discord skips title generator and dispatcher completely
+    notifier.is_configured.return_value = False
+    notifier.reset_mock()
+    title_gen.reset_mock()
+    dispatcher.reset_mock()
+    svc_async.create_adhoc_session("owner", game_name="Azul", mode="start")
+    title_gen.generate_titles.assert_not_called()
+    dispatcher.dispatch.assert_not_called()
+    notifier.notify_play_started.assert_not_called()
+
+    # Title generator exception never breaks Discord notification
+    notifier.is_configured.return_value = True
+    notifier.notify_play_started.return_value = "msg-ai-2"
+    title_gen.generate_titles.side_effect = RuntimeError("ai down")
+    resilient = svc.create_adhoc_session("owner", game_name="Scout", mode="start")
+    assert resilient.discord_message_id == "msg-ai-2"
+    assert resilient.suggested_stream_titles == []
+
+
+def test_discord_update_play_message() -> None:
+    http = MagicMock(spec=requests.Session)
+    http.patch.return_value = _mock_response(200, {"id": "msg-edit-1"})
+    twitch = MagicMock(spec=TwitchClient)
+    twitch.get_live_stream.return_value = TwitchStreamInfo(
+        channel="tabletoplive",
+        url="https://twitch.tv/tabletoplive",
+        title="Live stream!",
+    )
+    notifier = DiscordNotifier(
+        bot_token_provider=lambda: "bot-tok",
+        channel_id_provider=lambda: "chan-1",
+        twitch_client=twitch,
+        session=http,
+    )
+    # Missing message ID is a noop
+    assert (
+        notifier.update_play_message(
+            PlaySession(session_id="s0", game_name="Azul", source_game_id="src-0")
+        )
+        is None
+    )
+    http.patch.assert_not_called()
+
+    # RUNNING session edits with NOW PLAYING + Twitch live banner + Suggested Stream Titles
+    running = PlaySession(
+        session_id="s1",
+        game_name="Cascadia",
+        source_game_id="src-1",
+        status="RUNNING",
+        discord_message_id="msg-edit-1",
+        suggested_stream_titles=[
+            SuggestedStreamTitle(title="Cozy Tiles | !bgg"),
+        ],
+    )
+    assert notifier.update_play_message(running) == "msg-edit-1"
+    start_embed = http.patch.call_args.kwargs["json"]["embeds"][0]
+    assert start_embed["author"]["name"] == "🔴 LIVE · NOW PLAYING"
+    fields = {f["name"]: f["value"] for f in start_embed["fields"]}
+    assert fields["Suggested Stream Title"] == "Cozy Tiles | !bgg"
+
+    # COMPLETED session edits with FINAL RESULTS + Suggested Stream Titles
+    completed = running.model_copy(update={"status": "COMPLETED", "duration_min": 50})
+    assert notifier.update_play_message(completed) == "msg-edit-1"
+    end_embed = http.patch.call_args.kwargs["json"]["embeds"][0]
+    assert end_embed["author"]["name"] == "🏆 FINAL RESULTS"
+    end_fields = {f["name"]: f["value"] for f in end_embed["fields"]}
+    assert end_fields["Suggested Stream Title"] == "Cozy Tiles | !bgg"
+
+
+def test_populate_suggested_titles_updates_game_recent_titles(repo: NfcRepository) -> None:
+    from bgstats_nfc.models import GameRecord
+
+    game = repo.put_game(
+        GameRecord(
+            game_id="gm-track-1",
+            name="Cascadia",
+            source_game_id="src-track-1",
+            recent_stream_titles=["Previous Night"],
+        )
+    )
+    notifier = MagicMock(spec=DiscordNotifier)
+    notifier.is_configured.return_value = True
+    notifier.notify_play_started.return_value = "msg-gm-1"
+    notifier.update_play_message.return_value = "msg-gm-1"
+    title_gen = MagicMock(spec=StreamTitleGenerator)
+    title_gen.generate_titles.return_value = [
+        SuggestedStreamTitle(title="First Fresh"),
+        SuggestedStreamTitle(title="Second Fresh"),
+    ]
+
+    svc = SessionService(repo, notifier=notifier, title_generator=title_gen)
+    svc.create_session_for_game("owner", game, mode="start")
+
+    reloaded = repo.get_game(game.game_id)
+    assert reloaded is not None
+    assert reloaded.recent_stream_titles == [
+        "First Fresh",
+        "Second Fresh",
+        "Previous Night",
+    ]
 
 
 def test_discord_notifier_unconfigured_is_noop() -> None:

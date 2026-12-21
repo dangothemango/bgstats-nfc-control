@@ -1893,3 +1893,416 @@ def test_remove_play_updates_stats_and_history(repo: NfcRepository) -> None:
     assert repo.get_player(p1["player_id"]).play_count == 0  # type: ignore[union-attr]
     assert repo.get_player(p1["player_id"]).last_played_at is None  # type: ignore[union-attr]
     assert "No completed plays logged yet." in client.get("/plays").text
+
+
+def test_public_bgg_endpoint_states_and_truncation(repo: NfcRepository) -> None:
+    client = _make_client(repo)
+
+    # Empty state works without authentication
+    r_empty = client.get("/api/public/bgg")
+    assert r_empty.status_code == 200
+    assert r_empty.headers["content-type"].startswith("text/plain")
+    assert r_empty.headers["cache-control"] == "no-store"
+    assert r_empty.text == "No game is currently on the table."
+
+    # Pair for API setup calls
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Staged session does NOT show as Now playing
+    staged = client.post(
+        "/api/sessions",
+        json={"game_name": "Cascadia", "bgg_id": 295947, "mode": "stage"},
+    ).json()["session"]
+    assert client.get("/api/public/bgg").text == "No game is currently on the table."
+
+    # Running session shows Now playing + BGG URL
+    assert client.post("/api/table/start").status_code == 200
+    unauth_client = _make_client(repo)
+    r_running = unauth_client.get("/api/public/bgg")
+    assert r_running.status_code == 200
+    assert r_running.text == "Now playing Cascadia — https://boardgamegeek.com/boardgame/295947"
+
+    # Paused and scoring also show Now playing
+    assert client.post(f"/api/sessions/{staged['session_id']}/pause").status_code == 200
+    assert unauth_client.get("/api/public/bgg").text == (
+        "Now playing Cascadia — https://boardgamegeek.com/boardgame/295947"
+    )
+    assert client.post("/api/table/end").status_code == 200
+    assert unauth_client.get("/api/public/bgg").text == (
+        "Now playing Cascadia — https://boardgamegeek.com/boardgame/295947"
+    )
+
+    # Completed session falls back to Last played
+    assert client.post(
+        f"/api/sessions/{staged['session_id']}/complete",
+        json={"players": [], "duration_min": 40},
+    ).status_code == 200
+    assert unauth_client.get("/api/public/bgg").text == (
+        "Last played Cascadia — https://boardgamegeek.com/boardgame/295947"
+    )
+
+    # Missing BGG ID prints graceful message
+    no_bgg = client.post(
+        "/api/sessions",
+        json={"game_name": "House Game", "mode": "start"},
+    ).json()["session"]
+    assert unauth_client.get("/api/public/bgg").text == (
+        "Now playing House Game (no BoardGameGeek link on file)"
+    )
+    assert client.post(
+        f"/api/sessions/{no_bgg['session_id']}/cancel"
+    ).status_code == 200
+
+    # Long name truncates to <= 380 UTF-8 bytes without cutting off the BGG URL
+    long_name = "Super Mega Ultra Tabletop Adventure Edition " * 12
+    client.post(
+        "/api/sessions",
+        json={"game_name": long_name, "bgg_id": 123456, "mode": "start"},
+    )
+    r_long = unauth_client.get("/api/public/bgg")
+    assert r_long.status_code == 200
+    assert len(r_long.text.encode("utf-8")) <= 380
+    assert r_long.text.endswith("... — https://boardgamegeek.com/boardgame/123456")
+
+
+def test_public_bgg_endpoint_optional_token(repo: NfcRepository) -> None:
+    settings = Settings(
+        table_name="unused-in-test",
+        base_url="https://nfc.example.com",
+        owner_api_token="owner-secret",
+        public_bgg_token="se-key-123",
+        cookie_secure=False,
+    )
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        sheets_sync=SheetsSyncService(repo=repo),
+        bgg_client=BggClient(fetcher=lambda _u, _h, _t: b"<items/>"),
+    )
+    client = TestClient(app)
+
+    assert client.get("/api/public/bgg").status_code == 401
+    assert client.get("/api/public/bgg?key=wrong").status_code == 401
+    r_ok = client.get("/api/public/bgg?key=se-key-123")
+    assert r_ok.status_code == 200
+    assert r_ok.text == "No game is currently on the table."
+
+
+def test_settings_style_guide_save_and_twitch_import(repo: NfcRepository) -> None:
+    from bgstats_nfc.models import PlaySession, SuggestedStreamTitle
+    from bgstats_nfc.services.twitch import TwitchClient
+
+    settings = Settings(
+        table_name="unused-in-test",
+        base_url="https://nfc.example.com",
+        owner_api_token="test-secret-token",
+        cookie_secure=False,
+    )
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        sheets_sync=SheetsSyncService(repo=repo),
+        bgg_client=BggClient(fetcher=lambda _u, _h, _t: b"<items/>"),
+    )
+    mock_twitch = MagicMock(spec=TwitchClient)
+    mock_twitch.get_recent_stream_titles.return_value = [
+        "Old Human Title | !bgg",
+        "AI Repeat Title!",
+        "Another Human Stream",
+        "Pinned Already",
+    ]
+    # Patch twitch client reference via route closure by creating app with real Twitch mocked
+    from unittest.mock import patch
+
+    with patch(
+        "bgstats_nfc.services.twitch.TwitchClient.get_recent_stream_titles",
+        return_value=mock_twitch.get_recent_stream_titles.return_value,
+    ):
+        client = TestClient(app)
+        assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+        # Initial /settings renders the Stream Title Style Guide card
+        r_page = client.get("/settings")
+        assert r_page.status_code == 200
+        assert "Stream Title Style Guide" in r_page.text
+        assert "Import Recent Twitch Titles" in r_page.text
+
+        # Save style guide
+        r_save = client.post(
+            "/settings/style-guide",
+            data={
+                "voice_rules": "Casual & friendly.",
+                "example_titles": "Pinned Already\n  \npinned already\nSecond Pinned",
+                "avoid_phrases": "Chaos, Showdown\nEpic, chaos",
+                "avoid_recent_ai_repeats": "true",
+            },
+            follow_redirects=False,
+        )
+        assert r_save.status_code == 303
+        assert "/settings?notice=" in r_save.headers["location"]
+
+        api_guide = client.get("/api/settings/style-guide").json()["style_guide"]
+        assert api_guide["voice_rules"] == "Casual & friendly."
+        assert api_guide["example_titles"] == ["Pinned Already", "Second Pinned"]
+        assert api_guide["avoid_phrases"] == ["Chaos", "Showdown", "Epic"]
+        assert api_guide["avoid_recent_ai_repeats"] is True
+        assert api_guide["use_twitch_history"] is False
+
+        r_reloaded = client.get("/settings")
+        assert "Casual &amp; friendly." in r_reloaded.text
+        assert "Pinned Already" in r_reloaded.text
+
+        # Seed a past AI-generated title that should be skipped during Twitch import
+        repo.put_session(
+            PlaySession(
+                session_id="s-prev-ai",
+                game_name="Cascadia",
+                source_game_id="src-prev",
+                suggested_stream_titles=[
+                    SuggestedStreamTitle(title="AI Repeat Title"),
+                ],
+            )
+        )
+
+        r_import = client.post("/settings/style-guide/import-twitch", follow_redirects=False)
+        assert r_import.status_code == 303
+        assert "Imported+2+titles" in r_import.headers["location"]
+
+        updated = client.get("/api/settings/style-guide").json()["style_guide"]
+        assert updated["example_titles"] == [
+            "Pinned Already",
+            "Second Pinned",
+            "Old Human Title | !bgg",
+            "Another Human Stream",
+        ]
+
+        # Re-importing adds nothing new
+        r_import_again = client.post(
+            "/settings/style-guide/import-twitch", follow_redirects=False
+        )
+        assert r_import_again.status_code == 303
+        assert "No+new+human-written" in r_import_again.headers["location"]
+
+
+def test_settings_sample_title_preview_api_and_ui(repo: NfcRepository) -> None:
+    from bgstats_nfc.models import GameRecord, PlayerRecord, SuggestedStreamTitle
+    from bgstats_nfc.services.ai_titles import StreamTitleGenerator
+    from bgstats_nfc.services.discord import DiscordNotifier
+
+    game = repo.put_game(
+        GameRecord(
+            game_id="gm-prev-1",
+            name="Cascadia",
+            bgg_id=295947,
+            source_game_id="src-cascadia",
+        )
+    )
+    repo.put_player(
+        PlayerRecord(
+            player_id="pl-dan",
+            name="Dan",
+            source_player_id="src-dan",
+            is_default=True,
+        )
+    )
+
+    mock_title_gen = MagicMock(spec=StreamTitleGenerator)
+    mock_title_gen.generate_titles.return_value = [
+        SuggestedStreamTitle(title="First Sample | !bgg"),
+        SuggestedStreamTitle(title="Second Sample | !bgg"),
+    ]
+    mock_discord = MagicMock(spec=DiscordNotifier)
+
+    settings = Settings(
+        table_name="unused-in-test",
+        base_url="https://nfc.example.com",
+        owner_api_token="test-secret-token",
+        ai_titles_enabled=True,
+        cookie_secure=False,
+    )
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        sheets_sync=SheetsSyncService(repo=repo),
+        bgg_client=BggClient(fetcher=lambda _u, _h, _t: b"<items/>"),
+        discord_notifier=mock_discord,
+        title_generator=mock_title_gen,
+    )
+    client = TestClient(app)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # Settings page renders Test Sample Titles card with library games and default players
+    r_settings = client.get("/settings")
+    assert r_settings.status_code == 200
+    assert "Test Sample Titles" in r_settings.text
+    assert 'id="preview-game-id"' in r_settings.text
+    assert "Cascadia" in r_settings.text
+    assert 'value="Dan"' in r_settings.text
+    assert 'data-dev-mode="false"' in r_settings.text
+    assert 'id="preview-clear-history-btn"' not in r_settings.text
+
+    # Validation errors
+    assert client.post("/api/settings/style-guide/preview", json={}).status_code == 400
+    assert (
+        client.post(
+            "/api/settings/style-guide/preview",
+            json={"game_id": "missing-id"},
+        ).status_code
+        == 404
+    )
+
+    # Preview using library game + unsaved style guide overrides
+    r_preview = client.post(
+        "/api/settings/style-guide/preview",
+        json={
+            "game_id": game.game_id,
+            "players": "Dan, Alex",
+            "voice_rules": "Keep it short.",
+            "example_titles": "Friday Night Tiles | !bgg",
+            "avoid_phrases": "Chaos, Epic",
+            "use_twitch_history": False,
+            "avoid_recent_ai_repeats": True,
+        },
+    )
+    assert r_preview.status_code == 200
+    body = r_preview.json()
+    assert body["game_name"] == "Cascadia"
+    assert body["ai_titles_enabled"] is True
+    assert body["warning"] is None
+    assert body["titles"] == [
+        {"provider": "", "title": "First Sample | !bgg"},
+        {"provider": "", "title": "Second Sample | !bgg"},
+    ]
+
+    # Does NOT persist a session or post to Discord
+    assert repo.list_sessions() == []
+    mock_discord.notify_play_started.assert_not_called()
+
+    call_args = mock_title_gen.generate_titles.call_args
+    passed_session = call_args.args[0]
+    passed_override = call_args.kwargs["style_guide_override"]
+    assert passed_session.game_name == "Cascadia"
+    assert passed_session.bgg_id == 295947
+    assert [p.name for p in passed_session.players] == ["Dan", "Alex"]
+    assert passed_override.voice_rules == "Keep it short."
+    assert passed_override.example_titles == ["Friday Night Tiles | !bgg"]
+    assert passed_override.avoid_phrases == ["Chaos", "Epic"]
+
+    # Preview using custom game name overrides game_id cleanly and ignores history in prod
+    r_custom = client.post(
+        "/api/settings/style-guide/preview",
+        json={
+            "game_name": "Wingspan",
+            "preview_recent_titles": ["Should Be Ignored In Prod"],
+        },
+    )
+    assert r_custom.status_code == 200
+    assert r_custom.json()["game_name"] == "Wingspan"
+    assert mock_title_gen.generate_titles.call_args.args[0].game_name == "Wingspan"
+    assert mock_title_gen.generate_titles.call_args.kwargs["style_guide_override"] is None
+    assert mock_title_gen.generate_titles.call_args.kwargs["extra_recent_titles"] is None
+
+    # In dev_mode=True, preview_recent_titles are forwarded and clear button is rendered
+    dev_settings = Settings(
+        table_name="unused-in-test",
+        base_url="http://127.0.0.1:8000",
+        owner_api_token="test-secret-token",
+        ai_titles_enabled=True,
+        cookie_secure=False,
+        dev_mode=True,
+    )
+    dev_app = create_app(
+        settings=dev_settings,
+        repo=repo,
+        sheets_sync=SheetsSyncService(repo=repo),
+        bgg_client=BggClient(fetcher=lambda _u, _h, _t: b"<items/>"),
+        discord_notifier=mock_discord,
+        title_generator=mock_title_gen,
+    )
+    dev_client = TestClient(dev_app)
+    assert dev_client.get("/auth/setup?token=test-secret-token").status_code == 200
+    r_dev_settings = dev_client.get("/settings")
+    assert 'data-dev-mode="true"' in r_dev_settings.text
+    assert 'id="preview-clear-history-btn"' in r_dev_settings.text
+
+    r_dev_preview = dev_client.post(
+        "/api/settings/style-guide/preview",
+        json={
+            "game_name": "Wingspan",
+            "preview_recent_titles": ["Which guy builds the best nest in Wingspan?"],
+        },
+    )
+    assert r_dev_preview.status_code == 200
+    assert mock_title_gen.generate_titles.call_args.kwargs["extra_recent_titles"] == [
+        "Which guy builds the best nest in Wingspan?"
+    ]
+
+
+def test_settings_style_guide_refine_api_and_ui(repo: NfcRepository) -> None:
+    from bgstats_nfc.models import StyleGuideRefinement
+    from bgstats_nfc.services.ai_titles import StreamTitleGenerator
+
+    mock_title_gen = MagicMock(spec=StreamTitleGenerator)
+    mock_title_gen.refine_style_guide.return_value = StyleGuideRefinement(
+        voice_rules="Updated voice rules.",
+        example_titles=["Just some bird guys in Wingspan"],
+        avoid_phrases=["Lone", "Chaos"],
+        summary="Switched statements to plural guys.",
+    )
+    settings = Settings(
+        table_name="unused-in-test",
+        base_url="https://nfc.example.com",
+        owner_api_token="test-secret-token",
+        gemini_api_key="gem-key",
+        cookie_secure=False,
+    )
+    app = create_app(
+        settings=settings,
+        repo=repo,
+        sheets_sync=SheetsSyncService(repo=repo),
+        bgg_client=BggClient(fetcher=lambda _u, _h, _t: b"<items/>"),
+        title_generator=mock_title_gen,
+    )
+    client = TestClient(app)
+    assert client.get("/auth/setup?token=test-secret-token").status_code == 200
+
+    # UI renders coach input and button
+    r_settings = client.get("/settings")
+    assert r_settings.status_code == 200
+    assert 'id="style-coach-prompt"' in r_settings.text
+    assert 'id="style-coach-btn"' in r_settings.text
+
+    # Refine forwards form state + sample titles and does NOT save to DynamoDB
+    r_refine = client.post(
+        "/api/settings/style-guide/refine",
+        json={
+            "instruction": "Make statements plural guys.",
+            "voice_rules": "Old rule.",
+            "example_titles": "Old Example 1\nOld Example 2",
+            "avoid_phrases": "Epic, Showdown",
+            "last_sample_titles": ["Gemini: Just a lone bird guy in Wingspan"],
+        },
+    )
+    assert r_refine.status_code == 200
+    assert r_refine.json() == {
+        "voice_rules": "Updated voice rules.",
+        "example_titles": ["Just some bird guys in Wingspan"],
+        "avoid_phrases": ["Lone", "Chaos"],
+        "summary": "Switched statements to plural guys.",
+    }
+    assert repo.get_style_guide() is None
+
+    call_args = mock_title_gen.refine_style_guide.call_args
+    assert call_args.args[0] == "Make statements plural guys."
+    assert call_args.kwargs["current_guide"].example_titles == ["Old Example 1", "Old Example 2"]
+    assert call_args.kwargs["last_sample_titles"] == ["Gemini: Just a lone bird guy in Wingspan"]
+
+    # ValueError -> 400, RuntimeError -> 502
+    mock_title_gen.refine_style_guide.side_effect = ValueError("Enter an instruction.")
+    assert (
+        client.post("/api/settings/style-guide/refine", json={"instruction": ""}).status_code
+        == 400
+    )
+    mock_title_gen.refine_style_guide.side_effect = RuntimeError("Gemini failed (HTTP 503)")
+    r_err = client.post("/api/settings/style-guide/refine", json={"instruction": "Try again"})
+    assert r_err.status_code == 502

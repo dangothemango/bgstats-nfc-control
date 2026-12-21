@@ -83,6 +83,21 @@ def _build_footer(session: PlaySession) -> dict[str, str] | None:
     return {"text": " • ".join(parts)}
 
 
+def _build_suggested_titles_field(session: PlaySession) -> dict[str, Any] | None:
+    entries = [t.title.strip() for t in session.suggested_stream_titles if t.title.strip()]
+    if not entries:
+        return None
+    if len(entries) == 1:
+        field_name = "Suggested Stream Title"
+        value = entries[0]
+    else:
+        field_name = "Suggested Stream Titles"
+        value = "\n".join(f"- {title}" for title in entries)
+    if len(value) > 1024:
+        value = value[:1021].rstrip() + "..."
+    return {"name": field_name, "value": value, "inline": False}
+
+
 def _epoch_to_iso(epoch: int | None) -> str | None:
     if not epoch:
         return None
@@ -115,6 +130,10 @@ class DiscordNotifier:
         if not bot_token or not channel_id:
             return None
         return bot_token, channel_id
+
+    def is_configured(self) -> bool:
+        """Return True when both Discord bot token and channel ID are available."""
+        return self._resolve_credentials() is not None
 
     def _resolve_thumbnail(self, session: PlaySession) -> str | None:
         existing = session.thumbnail_url or session.image_url
@@ -218,15 +237,20 @@ class DiscordNotifier:
         if session.started_at:
             desc_lines.append(f"⏱️ Started <t:{session.started_at}:R>")
 
+        fields: list[dict[str, Any]] = [
+            {"name": players_label, "value": players_text, "inline": False},
+        ]
+        suggested_field = _build_suggested_titles_field(session)
+        if suggested_field is not None:
+            fields.append(suggested_field)
+
         embed: dict[str, Any] = {
             "author": {
                 "name": "🔴 LIVE · NOW PLAYING" if live_stream is not None else "🎲 NOW PLAYING"
             },
             "title": session.game_name,
             "color": _COLOR_PLAY_LIVE if live_stream is not None else _COLOR_PLAY_START,
-            "fields": [
-                {"name": players_label, "value": players_text, "inline": False},
-            ],
+            "fields": fields,
         }
         if desc_lines:
             embed["description"] = "\n".join(desc_lines)
@@ -296,6 +320,9 @@ class DiscordNotifier:
                     "inline": True,
                 }
             )
+        suggested_field = _build_suggested_titles_field(session)
+        if suggested_field is not None:
+            fields.append(suggested_field)
 
         embed: dict[str, Any] = {
             "author": {"name": "🏆 FINAL RESULTS"},
@@ -366,6 +393,40 @@ class DiscordNotifier:
                 return None
 
         return self._create_message(bot_token, channel_id, payload)
+
+    def update_play_message(self, session: PlaySession) -> str | None:
+        """Edit an existing Discord play message in place (used for background AI titles)."""
+        if not session.discord_message_id:
+            return None
+        creds = self._resolve_credentials()
+        if creds is None:
+            return None
+        bot_token, channel_id = creds
+
+        thumbnail_url = self._resolve_thumbnail(session)
+        if session.status == "COMPLETED":
+            payload = self.build_play_ended_payload(session, thumbnail_url=thumbnail_url)
+        else:
+            live_stream: TwitchStreamInfo | None = None
+            if self._twitch_client is not None:
+                try:
+                    live_stream = self._twitch_client.get_live_stream()
+                except Exception as exc:  # pragma: no cover - defensive guard
+                    logger.warning("Twitch live check failed: %s", type(exc).__name__)
+                    live_stream = None
+            payload = self.build_play_started_payload(
+                session,
+                live_stream=live_stream,
+                thumbnail_url=thumbnail_url,
+            )
+
+        edited_id, _not_found = self._edit_message(
+            bot_token,
+            channel_id,
+            session.discord_message_id,
+            payload,
+        )
+        return edited_id
 
     def delete_play_message(self, session: PlaySession) -> bool:
         """Best-effort delete of the Discord bot message linked to a play session."""

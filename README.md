@@ -69,11 +69,21 @@ iPhone background NFC tags always prompt with a banner tap before opening Safari
   - Action: **Get Contents of URL** (`POST https://nfc.example.com/api/table/end`, same `Authorization` header)
   - Follow with **Open URLs**: `https://nfc.example.com` + `redirect_url` from the JSON response so the Scorecard pops straight open!
 
-### 4. Discord Bot & Twitch Live Alerts (Optional)
+### 4. Discord Bot, Twitch Live Alerts & AI Stream Titles (Optional)
 - When configured, starting a table timer posts a live Discord embed with the player list, BGG link, cover thumbnail, and an optional **Watch Live on Twitch** button if your configured Twitch channel is currently live.
 - Finishing the Scorecard edits that same Discord message in place with final scores, medals, and game length, and removes the live Twitch button.
 - Deleting a play also deletes its corresponding Discord message (best-effort).
+- **AI Suggested Stream Titles:** Automatically enabled in AWS Lambda (`AI_TITLES_ENABLED=true`) when `GEMINI_API_KEY` is configured. On play start when Discord is configured, Discord posts **immediately** and a background task (async `TitleWorkerFunction` Lambda on AWS, daemon thread locally) generates 3 distinct title options using BoardGameGeek game details (co-op/competitive mode, categories, mechanics, and summary) with automatic transient-error retries and exponential backoff (e.g., HTTP `429`/`503`/timeouts; never retries `400`/`401`/`403`/`404`), then edits the Discord embed in place once ready. Override models via `GEMINI_MODEL_ID` and `GEMINI_COACH_MODEL_ID` if desired.
+  - Configure a pinned **Stream Title Style Guide** on `/settings` (voice rules, human-written example titles, banned clichés, one-click Twitch VOD import, automatic avoidance of past AI-generated phrasing, and an **AI Style Guide Assistant**; requires a paid API tier) so suggestions stay anchored to your real voice instead of copying old AI output. Results appear in the Discord embed under **Suggested Stream Titles** (or **Suggested Stream Title** for a single entry) while keeping the game name as the embed title.
 - **Bot Setup:** Install the bot into your server using **Guild Install** and grant the target channel `View Channel`, `Send Messages`, and `Embed Links` permissions.
+
+### 5. StreamElements `!bgg` Integration
+- Point your StreamElements `!bgg` custom command at the public plain-text endpoint using `$(customapi ...)`:
+  ```text
+  $(customapi https://nfc.example.com/api/public/bgg)
+  ```
+- If you set `PUBLIC_BGG_TOKEN` in `.env` / SSM (`public-bgg-token`), append `?key=<YOUR_TOKEN>` to the URL above.
+- Returns `Now playing <Game> — https://boardgamegeek.com/boardgame/<id>` while a timer is active (`RUNNING`, `PAUSED`, or `SCORING`), falls back to `Last played <Game> — ...` after completion, and returns `No game is currently on the table.` when idle. Responses are capped at 380 UTF-8 bytes without truncating the BGG URL.
 
 ---
 
@@ -167,7 +177,7 @@ uv run python scripts/sync_ssm_from_env.py --env-file .env.prod --region <AWS_RE
 uv run python scripts/sync_ssm_from_env.py --env-file .env.prod --region <AWS_REGION>
 ```
 
-Supported `.env` keys: `OWNER_API_TOKEN`, `BGG_API_TOKEN`, `GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID`, `TWITCH_CHANNEL`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`.
+Supported `.env` keys: `OWNER_API_TOKEN`, `BGG_API_TOKEN`, `GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID`, `TWITCH_CHANNEL`, `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `PUBLIC_BGG_TOKEN`, `GEMINI_API_KEY`, `GEMINI_MODEL_ID`, `GEMINI_COACH_MODEL_ID`.
 
 #### Option B: Set parameters manually with the AWS CLI
 

@@ -993,4 +993,272 @@
       }
     });
   });
+
+  // 16. Sample Stream Title Preview on /settings
+  var previewForm = document.getElementById("style-guide-preview-form");
+  var previewBox = document.getElementById("preview-titles-box");
+  if (previewForm && previewBox) {
+    var previewBtn = document.getElementById("preview-titles-btn");
+    var previewStatus = document.getElementById("preview-titles-status");
+    var previewList = document.getElementById("preview-titles-list");
+    var gameSelect = document.getElementById("preview-game-id");
+    var gameNameInput = document.getElementById("preview-game-name");
+    var playersInput = document.getElementById("preview-players");
+    var styleForm = document.getElementById("style-guide-form");
+    var isDevMode = previewForm.getAttribute("data-dev-mode") === "true";
+    var clearHistoryBtn = document.getElementById("preview-clear-history-btn");
+    var devPreviewHistory = [];
+
+    var syncDevHistoryBtn = function () {
+      if (!clearHistoryBtn) return;
+      if (isDevMode && devPreviewHistory.length > 0) {
+        clearHistoryBtn.hidden = false;
+        clearHistoryBtn.textContent =
+          "Clear Dev Preview History (" + devPreviewHistory.length + ")";
+      } else {
+        clearHistoryBtn.hidden = true;
+      }
+    };
+
+    if (clearHistoryBtn && isDevMode) {
+      clearHistoryBtn.addEventListener("click", function () {
+        devPreviewHistory = [];
+        syncDevHistoryBtn();
+        if (previewStatus) {
+          previewStatus.textContent = "Dev preview history cleared.";
+        }
+      });
+    }
+
+    previewForm.addEventListener("submit", function (evt) {
+      evt.preventDefault();
+      var gameId = gameSelect ? (gameSelect.value || "").trim() : "";
+      var gameName = gameNameInput ? (gameNameInput.value || "").trim() : "";
+      var players = playersInput ? (playersInput.value || "").trim() : "";
+
+      if (!gameId && !gameName) {
+        previewBox.hidden = false;
+        if (previewList) previewList.innerHTML = "";
+        if (previewStatus) {
+          previewStatus.textContent = "Pick a game or type a game name first.";
+        }
+        return;
+      }
+
+      var payload = {
+        game_id: gameId || null,
+        game_name: gameName || null,
+        players: players,
+      };
+      if (isDevMode) {
+        payload.preview_recent_titles = devPreviewHistory.slice(0, 10);
+      }
+      if (styleForm) {
+        var voiceEl = document.getElementById("voice-rules");
+        var examplesEl = document.getElementById("example-titles");
+        var avoidEl = document.getElementById("avoid-phrases");
+        var avoidRepeatsEl = styleForm.querySelector('input[name="avoid_recent_ai_repeats"]');
+        var useTwitchEl = styleForm.querySelector('input[name="use_twitch_history"]');
+        if (voiceEl) payload.voice_rules = voiceEl.value;
+        if (examplesEl) payload.example_titles = examplesEl.value;
+        if (avoidEl) payload.avoid_phrases = avoidEl.value;
+        if (avoidRepeatsEl) payload.avoid_recent_ai_repeats = Boolean(avoidRepeatsEl.checked);
+        if (useTwitchEl) payload.use_twitch_history = Boolean(useTwitchEl.checked);
+      }
+
+      if (previewBtn) {
+        previewBtn.disabled = true;
+        previewBtn.textContent = "Generating...";
+      }
+      previewBox.hidden = false;
+      if (previewList) previewList.innerHTML = "";
+      if (previewStatus) previewStatus.textContent = "Generating sample titles...";
+
+      fetch("/api/settings/style-guide/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(payload),
+      })
+        .then(function (res) {
+          return res.json().then(function (data) {
+            return { ok: res.ok, data: data };
+          });
+        })
+        .then(function (result) {
+          if (!result.ok) {
+            if (previewStatus) {
+              previewStatus.textContent =
+                (result.data && result.data.detail) || "Failed to generate titles.";
+            }
+            return;
+          }
+          var titles = (result.data && result.data.titles) || [];
+          if (isDevMode && titles.length > 0) {
+            var merged = [];
+            var seen = {};
+            titles
+              .map(function (t) {
+                return (t.title || "").trim();
+              })
+              .concat(devPreviewHistory)
+              .forEach(function (item) {
+                if (!item) return;
+                var key = item.toLowerCase();
+                if (seen[key]) return;
+                seen[key] = true;
+                merged.push(item);
+              });
+            devPreviewHistory = merged.slice(0, 10);
+            syncDevHistoryBtn();
+          }
+          if (previewList) {
+            previewList.innerHTML = "";
+            titles.forEach(function (entry) {
+              var row = document.createElement("div");
+              var titleText = entry.title || "";
+              row.textContent = titles.length === 1 ? titleText : "\u2022 " + titleText;
+              previewList.appendChild(row);
+            });
+          }
+          if (previewStatus) {
+            if (result.data && result.data.warning) {
+              previewStatus.textContent = result.data.warning;
+            } else {
+              var noun = titles.length === 1 ? "title" : "titles";
+              previewStatus.textContent =
+                "Generated " +
+                titles.length +
+                " sample " +
+                noun +
+                " for " +
+                result.data.game_name +
+                ".";
+            }
+          }
+        })
+        .catch(function () {
+          if (previewStatus) {
+            previewStatus.textContent = "Network error while generating sample titles.";
+          }
+        })
+        .finally(function () {
+          if (previewBtn) {
+            previewBtn.disabled = false;
+            previewBtn.textContent = "Generate Sample Titles";
+          }
+        });
+    });
+  }
+
+  // 17. AI Style Guide Assistant on /settings
+  var coachBtn = document.getElementById("style-coach-btn");
+  var coachPrompt = document.getElementById("style-coach-prompt");
+  if (coachBtn && coachPrompt) {
+    var coachStatus = document.getElementById("style-coach-status");
+    var coachUndoBtn = document.getElementById("style-coach-undo-btn");
+    var lastStyleSnapshot = null;
+
+    var setCoachStatus = function (msg) {
+      if (!coachStatus) return;
+      coachStatus.hidden = !msg;
+      coachStatus.textContent = msg || "";
+    };
+
+    if (coachUndoBtn) {
+      coachUndoBtn.addEventListener("click", function () {
+        if (!lastStyleSnapshot) return;
+        var voiceEl = document.getElementById("voice-rules");
+        var examplesEl = document.getElementById("example-titles");
+        var avoidEl = document.getElementById("avoid-phrases");
+        if (voiceEl) voiceEl.value = lastStyleSnapshot.voice_rules;
+        if (examplesEl) examplesEl.value = lastStyleSnapshot.example_titles;
+        if (avoidEl) avoidEl.value = lastStyleSnapshot.avoid_phrases;
+        lastStyleSnapshot = null;
+        coachUndoBtn.hidden = true;
+        setCoachStatus("Reverted last AI edit.");
+      });
+    }
+
+    coachBtn.addEventListener("click", function () {
+      var instruction = (coachPrompt.value || "").trim();
+      if (!instruction) {
+        setCoachStatus("Enter an instruction for the AI assistant first.");
+        coachPrompt.focus();
+        return;
+      }
+
+      var voiceEl = document.getElementById("voice-rules");
+      var examplesEl = document.getElementById("example-titles");
+      var avoidEl = document.getElementById("avoid-phrases");
+      var snapshot = {
+        voice_rules: voiceEl ? voiceEl.value : "",
+        example_titles: examplesEl ? examplesEl.value : "",
+        avoid_phrases: avoidEl ? avoidEl.value : "",
+      };
+
+      var sampleRows = document.querySelectorAll("#preview-titles-list > div");
+      var sampleTitles = [];
+      sampleRows.forEach(function (row) {
+        var text = (row.textContent || "").trim();
+        if (text) sampleTitles.push(text);
+      });
+
+      coachBtn.disabled = true;
+      coachBtn.textContent = "Refining style guide...";
+      setCoachStatus("Asking the AI assistant to refine your style guide...");
+
+      fetch("/api/settings/style-guide/refine", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          instruction: instruction,
+          voice_rules: snapshot.voice_rules,
+          example_titles: snapshot.example_titles,
+          avoid_phrases: snapshot.avoid_phrases,
+          last_sample_titles: sampleTitles.slice(0, 10),
+        }),
+      })
+        .then(function (res) {
+          return res.json().then(function (data) {
+            return { ok: res.ok, data: data };
+          });
+        })
+        .then(function (result) {
+          if (!result.ok) {
+            setCoachStatus(
+              (result.data && result.data.detail) || "Could not refine the style guide."
+            );
+            return;
+          }
+          lastStyleSnapshot = snapshot;
+          if (voiceEl) voiceEl.value = result.data.voice_rules || "";
+          if (examplesEl) {
+            examplesEl.value = Array.isArray(result.data.example_titles)
+              ? result.data.example_titles.join("\n")
+              : "";
+          }
+          if (avoidEl) {
+            avoidEl.value = Array.isArray(result.data.avoid_phrases)
+              ? result.data.avoid_phrases.join(", ")
+              : "";
+          }
+          coachPrompt.value = "";
+          if (coachUndoBtn) coachUndoBtn.hidden = false;
+          var summary = (result.data.summary || "Style guide updated.").trim();
+          setCoachStatus(
+            summary +
+              " Applied to the fields above (unsaved) — test with Generate Sample Titles or click Save Style Guide."
+          );
+        })
+        .catch(function () {
+          setCoachStatus("Network error while contacting the AI assistant.");
+        })
+        .finally(function () {
+          coachBtn.disabled = false;
+          coachBtn.textContent = "Refine Style Guide with AI";
+        });
+    });
+  }
 })();

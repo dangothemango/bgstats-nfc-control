@@ -11,14 +11,26 @@ from typing import Annotated, Any
 from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from bgstats_nfc.config import SecretResolver, Settings
-from bgstats_nfc.models import ActionType, GameRecord, PlaySession, SessionPlayer, normalize_tag_id
+from bgstats_nfc.models import (
+    ActionType,
+    GameRecord,
+    PlaySession,
+    SessionPlayer,
+    StreamTitleStyleGuide,
+    normalize_tag_id,
+)
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.ai_titles import (
+    StreamTitleGenerator,
+    TitleTaskDispatcher,
+    filter_out_ai_titles,
+)
 from bgstats_nfc.services.bgg import BggClient, BggSearchResult
 from bgstats_nfc.services.bgstats import build_add_play_url, build_bgg_game_url
 from bgstats_nfc.services.discord import DiscordNotifier
@@ -135,6 +147,26 @@ class SessionPlayersUpdateRequest(BaseModel):
     inline_player_name: str | None = None
 
 
+class StyleGuidePreviewRequest(BaseModel):
+    game_id: str | None = None
+    game_name: str | None = None
+    players: str = ""
+    voice_rules: str | None = None
+    example_titles: str | None = None
+    avoid_phrases: str | None = None
+    use_twitch_history: bool | None = None
+    avoid_recent_ai_repeats: bool | None = None
+    preview_recent_titles: list[str] = Field(default_factory=list)
+
+
+class StyleGuideRefineRequest(BaseModel):
+    instruction: str
+    voice_rules: str = ""
+    example_titles: str = ""
+    avoid_phrases: str = ""
+    last_sample_titles: list[str] = Field(default_factory=list)
+
+
 def _parse_optional_int(raw: str | None, field_name: str) -> int | None:
     if raw is None:
         return None
@@ -185,6 +217,41 @@ def _parse_optional_str(raw: str | None) -> str | None:
     return stripped or None
 
 
+def _parse_multiline_items(raw: str, *, max_items: int = 20) -> list[str]:
+    items: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(clean)
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def _parse_phrase_list(raw: str, *, max_items: int = 30) -> list[str]:
+    items: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        for part in line.split(","):
+            clean = part.strip()
+            if not clean:
+                continue
+            key = clean.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(clean)
+            if len(items) >= max_items:
+                return items
+    return items
+
+
 def _parse_scoring_flags(
     scoring_mode: str | None,
     highest_wins: str | None,
@@ -203,6 +270,39 @@ def _parse_scoring_flags(
     return (highest_wins is not None, no_points is not None)
 
 
+def format_public_bgg_response(
+    session: PlaySession,
+    *,
+    prefix: str,
+    max_bytes: int = 380,
+) -> str:
+    """Format a compact plain-text StreamElements response without truncating the BGG URL."""
+    name = " ".join(session.game_name.split()) or "Unknown Game"
+    if session.bgg_id:
+        suffix = f" — {build_bgg_game_url(session.bgg_id)}"
+    else:
+        suffix = " (no BoardGameGeek link on file)"
+
+    candidate = f"{prefix} {name}{suffix}"
+    if len(candidate.encode("utf-8")) <= max_bytes:
+        return candidate
+
+    ellipsis = "..."
+    available_bytes = (
+        max_bytes
+        - len(f"{prefix} ".encode())
+        - len(suffix.encode("utf-8"))
+        - len(ellipsis.encode("utf-8"))
+    )
+    if available_bytes <= 0:
+        return f"{prefix}{suffix}"[:max_bytes]
+
+    trimmed = name
+    while trimmed and len(trimmed.encode("utf-8")) > available_bytes:
+        trimmed = trimmed[:-1].rstrip()
+    return f"{prefix} {trimmed}{ellipsis}{suffix}"
+
+
 def create_app(
     settings: Settings | None = None,
     repo: NfcRepository | None = None,
@@ -210,6 +310,8 @@ def create_app(
     secret_resolver: SecretResolver | None = None,
     bgg_client: BggClient | None = None,
     discord_notifier: DiscordNotifier | None = None,
+    title_generator: StreamTitleGenerator | None = None,
+    title_dispatcher: TitleTaskDispatcher | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app with injectable repo and sheets service."""
     cfg = settings or Settings()
@@ -234,6 +336,39 @@ def create_app(
         twitch_client=active_twitch,
         bgg_client=active_bgg,
     )
+    active_title_generator = title_generator or StreamTitleGenerator(
+        enabled_provider=lambda: cfg.ai_titles_enabled,
+        gemini_api_key_provider=lambda: cfg.get_gemini_api_key(resolver),
+        gemini_model_provider=lambda: cfg.get_gemini_model_id(resolver),
+        gemini_coach_model_provider=lambda: cfg.get_gemini_coach_model_id(resolver),
+        region=cfg.aws_region,
+        twitch_client=active_twitch,
+        bgg_client=active_bgg,
+        style_guide_provider=active_repo.get_style_guide,
+        recent_ai_titles_provider=lambda: active_repo.list_recent_ai_titles(limit=20),
+        game_recent_titles_provider=lambda s: active_repo.list_game_recent_titles(
+            game_id=s.game_id,
+            game_name=s.game_name,
+            limit=10,
+        ),
+        http_timeout=30.0 if cfg.dev_mode else 24.0,
+        coach_timeout=60.0 if cfg.dev_mode else 27.0,
+        max_total_seconds=None if cfg.dev_mode else 26.0,
+    )
+
+    def _run_background_titles(session_id: str) -> None:
+        SessionService(
+            repo=active_repo,
+            notifier=active_discord,
+            title_generator=active_title_generator,
+        ).populate_suggested_titles(session_id)
+
+    active_title_dispatcher = title_dispatcher or TitleTaskDispatcher(
+        enabled_provider=lambda: cfg.ai_titles_enabled,
+        function_name_provider=lambda: cfg.title_worker_function_name,
+        local_runner=_run_background_titles,
+        region=cfg.aws_region,
+    )
 
     app = FastAPI(title="BG Stats NFC Control", version="0.2.0")
     app.state.settings = cfg
@@ -242,6 +377,8 @@ def create_app(
     app.state.resolver = resolver
     app.state.bgg_client = active_bgg
     app.state.discord_notifier = active_discord
+    app.state.title_generator = active_title_generator
+    app.state.title_dispatcher = active_title_dispatcher
 
     style_version = _static_asset_version("style.css")
     script_version = _static_asset_version("app.js")
@@ -278,7 +415,12 @@ def create_app(
         )
 
     def _sessions() -> SessionService:
-        return SessionService(repo=active_repo, notifier=active_discord)
+        return SessionService(
+            repo=active_repo,
+            notifier=active_discord,
+            title_generator=active_title_generator,
+            title_dispatcher=active_title_dispatcher,
+        )
 
     def _router() -> TapRouter:
         return TapRouter(
@@ -361,6 +503,32 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/public/bgg", response_class=PlainTextResponse)
+    def public_bgg(key: str = Query(default="")) -> PlainTextResponse:
+        expected_key = cfg.get_public_bgg_token(resolver)
+        if expected_key and not verify_bearer_or_token(key, expected_key):
+            return PlainTextResponse(
+                "Unauthorized",
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        active = active_repo.get_active_session(cfg.default_user_id)
+        if active is not None and active.status in {"RUNNING", "PAUSED", "SCORING"}:
+            return PlainTextResponse(
+                format_public_bgg_response(active, prefix="Now playing"),
+                headers={"Cache-Control": "no-store"},
+            )
+        completed = active_repo.list_sessions(status="COMPLETED", limit=1)
+        if completed:
+            return PlainTextResponse(
+                format_public_bgg_response(completed[0], prefix="Last played"),
+                headers={"Cache-Control": "no-store"},
+            )
+        return PlainTextResponse(
+            "No game is currently on the table.",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/auth/setup")
     def auth_setup(
         request: Request,
@@ -439,13 +607,29 @@ def create_app(
     def settings_page(
         request: Request,
         saved: bool = Query(default=False),
+        notice: str | None = Query(default=None),
     ) -> HTMLResponse:
+        style_guide = active_repo.get_style_guide() or StreamTitleStyleGuide()
+        games = active_repo.list_games()
+        default_players = ", ".join(p.name for p in active_repo.list_players() if p.is_default)
+        twitch_configured = bool(
+            cfg.get_twitch_channel(resolver)
+            and cfg.get_twitch_client_id(resolver)
+            and cfg.get_twitch_client_secret(resolver)
+        )
         return _render(
             request,
             "settings.html",
             title="Settings",
             themes=THEME_OPTIONS,
             saved=saved,
+            notice=notice,
+            style_guide=style_guide,
+            games=games,
+            default_players=default_players,
+            twitch_configured=twitch_configured,
+            gemini_configured=bool((cfg.get_gemini_api_key(resolver) or "").strip()),
+            dev_mode=cfg.dev_mode,
         )
 
     @app.post("/settings/theme", dependencies=[Depends(require_owner)])
@@ -464,6 +648,173 @@ def create_app(
             path="/",
         )
         return resp
+
+    @app.post("/settings/style-guide", dependencies=[Depends(require_owner)])
+    def update_style_guide_submit(
+        voice_rules: str = Form(default=""),
+        example_titles: str = Form(default=""),
+        avoid_phrases: str = Form(default=""),
+        use_twitch_history: str | None = Form(default=None),
+        avoid_recent_ai_repeats: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        guide = StreamTitleStyleGuide(
+            voice_rules=voice_rules.strip(),
+            example_titles=_parse_multiline_items(example_titles, max_items=20),
+            avoid_phrases=_parse_phrase_list(avoid_phrases, max_items=30),
+            use_twitch_history=use_twitch_history is not None,
+            avoid_recent_ai_repeats=avoid_recent_ai_repeats is not None,
+        )
+        active_repo.put_style_guide(guide)
+        params = urlencode({"notice": "Stream title style guide saved."})
+        return RedirectResponse(url=f"/settings?{params}", status_code=303)
+
+    @app.post("/settings/style-guide/import-twitch", dependencies=[Depends(require_owner)])
+    def import_twitch_style_titles() -> RedirectResponse:
+        fetched = active_twitch.get_recent_stream_titles(limit=15)
+        recent_ai = active_repo.list_recent_ai_titles(limit=50)
+        human_titles = filter_out_ai_titles(fetched, recent_ai)
+        guide = active_repo.get_style_guide() or StreamTitleStyleGuide()
+        existing_keys = {t.lower() for t in guide.example_titles}
+        merged = list(guide.example_titles)
+        added_count = 0
+        for title in human_titles:
+            if len(merged) >= 20:
+                break
+            if title.lower() in existing_keys:
+                continue
+            existing_keys.add(title.lower())
+            merged.append(title)
+            added_count += 1
+        if added_count > 0:
+            active_repo.put_style_guide(guide.model_copy(update={"example_titles": merged}))
+            noun = "title" if added_count == 1 else "titles"
+            msg = f"Imported {added_count} {noun} from Twitch VODs."
+        else:
+            msg = "No new human-written Twitch titles found."
+        return RedirectResponse(url=f"/settings?{urlencode({'notice': msg})}", status_code=303)
+
+    @app.get("/api/settings/style-guide", dependencies=[Depends(require_owner)])
+    def api_get_style_guide() -> dict[str, Any]:
+        guide = active_repo.get_style_guide() or StreamTitleStyleGuide()
+        return {"style_guide": guide.model_dump()}
+
+    @app.post("/api/settings/style-guide/refine", dependencies=[Depends(require_owner)])
+    def api_refine_style_guide(body: StyleGuideRefineRequest) -> dict[str, Any]:
+        current_guide = StreamTitleStyleGuide(
+            voice_rules=body.voice_rules.strip(),
+            example_titles=_parse_multiline_items(body.example_titles, max_items=20),
+            avoid_phrases=_parse_phrase_list(body.avoid_phrases, max_items=30),
+        )
+        try:
+            refinement = active_title_generator.refine_style_guide(
+                body.instruction,
+                current_guide=current_guide,
+                last_sample_titles=body.last_sample_titles[:10],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return refinement.model_dump()
+
+    @app.post("/api/settings/style-guide/preview", dependencies=[Depends(require_owner)])
+    def api_preview_style_guide_titles(body: StyleGuidePreviewRequest) -> dict[str, Any]:
+        custom_name = _parse_optional_str(body.game_name)
+        game_id = _parse_optional_str(body.game_id)
+        if custom_name:
+            resolved_name = custom_name
+            bgg_id: int | None = None
+            source_game_id = "preview"
+        elif game_id:
+            game = active_repo.get_game(game_id)
+            if game is None:
+                raise HTTPException(status_code=404, detail="Game not found")
+            resolved_name = game.name
+            bgg_id = game.bgg_id
+            source_game_id = game.source_game_id
+        else:
+            raise HTTPException(status_code=400, detail="Select a game or enter a game name.")
+
+        player_names = _parse_phrase_list(body.players, max_items=12)
+        preview_players = [
+            SessionPlayer(name=name, source_player_id=f"preview-{idx}")
+            for idx, name in enumerate(player_names)
+        ]
+        synthetic_session = PlaySession(
+            session_id="preview",
+            game_name=resolved_name,
+            bgg_id=bgg_id,
+            source_game_id=source_game_id,
+            players=preview_players,
+        )
+
+        has_override = any(
+            val is not None
+            for val in (
+                body.voice_rules,
+                body.example_titles,
+                body.avoid_phrases,
+                body.use_twitch_history,
+                body.avoid_recent_ai_repeats,
+            )
+        )
+        override_guide: StreamTitleStyleGuide | None = None
+        if has_override:
+            base = active_repo.get_style_guide() or StreamTitleStyleGuide()
+            override_guide = StreamTitleStyleGuide(
+                voice_rules=(
+                    body.voice_rules.strip()
+                    if body.voice_rules is not None
+                    else base.voice_rules
+                ),
+                example_titles=(
+                    _parse_multiline_items(body.example_titles, max_items=20)
+                    if body.example_titles is not None
+                    else base.example_titles
+                ),
+                avoid_phrases=(
+                    _parse_phrase_list(body.avoid_phrases, max_items=30)
+                    if body.avoid_phrases is not None
+                    else base.avoid_phrases
+                ),
+                use_twitch_history=(
+                    body.use_twitch_history
+                    if body.use_twitch_history is not None
+                    else base.use_twitch_history
+                ),
+                avoid_recent_ai_repeats=(
+                    body.avoid_recent_ai_repeats
+                    if body.avoid_recent_ai_repeats is not None
+                    else base.avoid_recent_ai_repeats
+                ),
+            )
+
+        extra_recent: list[str] | None = None
+        if cfg.dev_mode:
+            cleaned_extras = [
+                t.strip() for t in body.preview_recent_titles if t and t.strip()
+            ][:10]
+            if cleaned_extras:
+                extra_recent = cleaned_extras
+
+        titles = active_title_generator.generate_titles(
+            synthetic_session,
+            style_guide_override=override_guide,
+            extra_recent_titles=extra_recent,
+        )
+        if not cfg.ai_titles_enabled:
+            warning: str | None = "AI title generation is disabled (set AI_TITLES_ENABLED=true)."
+        elif not titles:
+            warning = "No titles were returned — check model credentials and server logs."
+        else:
+            warning = None
+
+        return {
+            "game_name": resolved_name,
+            "titles": [t.model_dump() for t in titles],
+            "ai_titles_enabled": cfg.ai_titles_enabled,
+            "warning": warning,
+        }
 
     @app.get("/debug", response_class=HTMLResponse, dependencies=[Depends(require_owner)])
     def debug_page(

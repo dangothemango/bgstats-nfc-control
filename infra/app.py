@@ -15,6 +15,12 @@ hosted_zone_name = app.node.try_get_context("hosted_zone_name") or None
 hosted_zone_id = app.node.try_get_context("hosted_zone_id")
 ssm_prefix = app.node.try_get_context("ssm_prefix") or "/bgstats-nfc"
 shelf_timeout = int(app.node.try_get_context("shelf_mode_timeout_seconds") or 300)
+enable_ai_titles_raw = app.node.try_get_context("enable_ai_titles")
+enable_ai_titles = (
+    True
+    if enable_ai_titles_raw is None
+    else str(enable_ai_titles_raw).lower() in {"true", "1", "yes"}
+)
 
 enable_custom_domain_raw = app.node.try_get_context("enable_custom_domain")
 enable_custom_domain = (
@@ -40,6 +46,7 @@ NfcControlStack(
     enable_custom_domain=enable_custom_domain,
     ssm_prefix=ssm_prefix,
     shelf_mode_timeout_seconds=shelf_timeout,
+    enable_ai_titles=enable_ai_titles,
     env=cdk.Environment(
         account=os.getenv("CDK_DEFAULT_ACCOUNT"),
         region=region,

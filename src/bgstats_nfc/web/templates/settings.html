@@ -7,6 +7,12 @@
 </section>
 {% endif %}
 
+{% if notice %}
+<section class="card card-highlight-success">
+  <strong>Settings:</strong> {{ notice }}
+</section>
+{% endif %}
+
 <section class="card">
   <h1>Settings</h1>
   <h2 style="margin-top: 8px;">Display Style</h2>
@@ -29,6 +35,152 @@
     {% endfor %}
     <button type="submit" class="btn btn-primary btn-block">Save Style</button>
   </form>
+</section>
+
+<section class="card">
+  <h2>Stream Title Style Guide</h2>
+  <p class="small muted">
+    Keep Bedrock Claude and Gemini anchored to your authentic human style instead of drifting into past AI phrasing.
+  </p>
+
+  <form id="style-guide-form" method="post" action="/settings/style-guide" class="stack">
+    <div>
+      <label for="voice-rules">Voice &amp; Style Rules</label>
+      <textarea
+        id="voice-rules"
+        name="voice_rules"
+        rows="3"
+        placeholder="e.g. Keep it casual and fun. Always include !bgg at the end. Avoid hype clickbait."
+      >{{ style_guide.voice_rules }}</textarea>
+    </div>
+
+    <div>
+      <label for="example-titles">Pinned Human Example Titles (one per line, up to 20)</label>
+      <textarea
+        id="example-titles"
+        name="example_titles"
+        rows="6"
+        placeholder="e.g. Friday Board Games - Cascadia! | !bgg"
+      >{{ style_guide.example_titles | join('\n') }}</textarea>
+    </div>
+
+    <div>
+      <label for="avoid-phrases">Words / Clich&eacute;s to Avoid (comma or newline separated)</label>
+      <textarea
+        id="avoid-phrases"
+        name="avoid_phrases"
+        rows="2"
+        placeholder="e.g. Showdown, Chaos, Ultimate, Epic"
+      >{{ style_guide.avoid_phrases | join(', ') }}</textarea>
+    </div>
+
+    <label class="checkbox-row">
+      <input
+        type="checkbox"
+        name="avoid_recent_ai_repeats"
+        value="true"
+        {% if style_guide.avoid_recent_ai_repeats %}checked{% endif %}
+      >
+      <span>Avoid repeating recent AI-generated openings/structures</span>
+    </label>
+
+    <label class="checkbox-row">
+      <input
+        type="checkbox"
+        name="use_twitch_history"
+        value="true"
+        {% if style_guide.use_twitch_history %}checked{% endif %}
+      >
+      <span>Also blend live Twitch VODs (auto-filtered to skip past AI titles)</span>
+    </label>
+
+    <button type="submit" class="btn btn-primary btn-block">Save Style Guide</button>
+  </form>
+
+  <div class="stepper-box stack" style="margin-top: 12px;">
+    <div>
+      <label for="style-coach-prompt">AI Style Guide Assistant (Gemini High Effort)</label>
+      <textarea
+        id="style-coach-prompt"
+        rows="3"
+        placeholder="e.g. Statements should always be plural ('Just some bird guys...'), questions use singular 'guy'. Never imply a solo player."
+      ></textarea>
+    </div>
+    <button
+      type="button"
+      id="style-coach-btn"
+      class="btn btn-secondary btn-block"
+      {% if not gemini_configured %}title="Set GEMINI_API_KEY to use the AI Style Guide Assistant"{% endif %}
+    >Refine Style Guide with Gemini</button>
+    <button type="button" id="style-coach-undo-btn" class="btn btn-secondary btn-sm" hidden>Undo Last AI Edit</button>
+    <p id="style-coach-status" class="small muted" style="margin: 0;" hidden></p>
+    <p class="small muted" style="margin: 0;">
+      Uses Gemini high-effort reasoning to update the fields above without saving yet. Test with Generate Sample Titles below, then click Save Style Guide.
+    </p>
+  </div>
+
+  <form method="post" action="/settings/style-guide/import-twitch" class="stack" style="margin-top: 12px;">
+    <button
+      type="submit"
+      class="btn btn-secondary btn-block"
+      {% if not twitch_configured %}title="Configure TWITCH_* credentials to import VOD titles"{% endif %}
+    >Import Recent Twitch Titles</button>
+    <p class="small muted" style="margin: 0;">
+      Snapshots recent Twitch VOD titles into your pinned list above while skipping previously AI-generated suggestions.
+    </p>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Test Sample Titles</h2>
+  <p class="small muted">
+    Pick a game from your library or type any title to preview competing AI suggestions using the style guide above (including unsaved edits). Nothing is saved or posted to Discord.
+  </p>
+
+  <form id="style-guide-preview-form" class="stack" data-dev-mode="{{ 'true' if dev_mode else 'false' }}">
+    {% if games %}
+    <div>
+      <label for="preview-game-id">Library Game</label>
+      <select id="preview-game-id" name="game_id">
+        <option value="">-- Select a library game --</option>
+        {% for g in games %}
+        <option value="{{ g.game_id }}">{{ g.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endif %}
+
+    <div>
+      <label for="preview-game-name">{% if games %}Or Type Any Game Name{% else %}Game Name{% endif %}</label>
+      <input
+        id="preview-game-name"
+        name="game_name"
+        type="text"
+        placeholder="e.g. Cascadia"
+      >
+    </div>
+
+    <div>
+      <label for="preview-players">Players (optional, comma-separated)</label>
+      <input
+        id="preview-players"
+        name="players"
+        type="text"
+        value="{{ default_players }}"
+        placeholder="e.g. Dan, Alex"
+      >
+    </div>
+
+    <button id="preview-titles-btn" type="submit" class="btn btn-primary btn-block">Generate Sample Titles</button>
+  </form>
+
+  <div id="preview-titles-box" class="stepper-box stack" style="margin-top: 12px;" hidden>
+    <p id="preview-titles-status" class="small muted" style="margin: 0;"></p>
+    <div id="preview-titles-list" class="stack"></div>
+    {% if dev_mode %}
+    <button type="button" id="preview-clear-history-btn" class="btn btn-secondary btn-sm" hidden>Clear Dev Preview History</button>
+    {% endif %}
+  </div>
 </section>
 
 <section class="card">

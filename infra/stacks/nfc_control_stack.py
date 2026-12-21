@@ -34,6 +34,7 @@ class NfcControlStack(cdk.Stack):
         enable_custom_domain: bool = True,
         ssm_prefix: str = "/bgstats-nfc",
         shelf_mode_timeout_seconds: int = 300,
+        enable_ai_titles: bool = True,
         code_asset_path: str | None = None,
         allow_source_fallback: bool = False,
         **kwargs: object,
@@ -85,12 +86,13 @@ class NfcControlStack(cdk.Stack):
             handler="bgstats_nfc.handlers.web_handler.handler",
             code=lambda_code,
             memory_size=512,
-            timeout=cdk.Duration.seconds(15),
+            timeout=cdk.Duration.seconds(29),
             environment={
                 "TABLE_NAME": table.table_name,
                 "SSM_PREFIX": ssm_prefix,
                 "BASE_URL": base_url,
                 "SHELF_MODE_TIMEOUT_SECONDS": str(shelf_mode_timeout_seconds),
+                "AI_TITLES_ENABLED": "true" if enable_ai_titles else "false",
             },
         )
         table.grant_read_write_data(web_fn)
@@ -144,6 +146,29 @@ class NfcControlStack(cdk.Stack):
         )
         web_fn.add_to_role_policy(ssm_policy)
         sheets_fn.add_to_role_policy(ssm_policy)
+
+        if enable_ai_titles:
+            title_worker_fn = lambda_.Function(
+                self,
+                "TitleWorkerFunction",
+                runtime=lambda_.Runtime.PYTHON_3_12,
+                handler="bgstats_nfc.handlers.title_worker_handler.handler",
+                code=lambda_code,
+                memory_size=512,
+                timeout=cdk.Duration.seconds(90),
+                environment={
+                    "TABLE_NAME": table.table_name,
+                    "SSM_PREFIX": ssm_prefix,
+                    "AI_TITLES_ENABLED": "true",
+                },
+            )
+            table.grant_read_write_data(title_worker_fn)
+            title_worker_fn.add_to_role_policy(ssm_policy)
+            title_worker_fn.grant_invoke(web_fn)
+            web_fn.add_environment(
+                "TITLE_WORKER_FUNCTION_NAME",
+                title_worker_fn.function_name,
+            )
 
         # ------------------------------------------------------------------
         # API Gateway HTTP API + Optional Custom Domain (Route 53 + ACM)

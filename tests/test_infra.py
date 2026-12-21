@@ -35,19 +35,37 @@ def test_cdk_stack_synthesizes_expected_resources() -> None:
         },
     )
 
-    # Web + Sheets Lambdas running Python 3.12
-    template.resource_count_is("AWS::Lambda::Function", 2)
+    # Web + Sheets + TitleWorker Lambdas running Python 3.12
+    template.resource_count_is("AWS::Lambda::Function", 3)
     template.has_resource_properties(
         "AWS::Lambda::Function",
         {
             "Runtime": "python3.12",
             "Handler": "bgstats_nfc.handlers.web_handler.handler",
+            "Timeout": 29,
             "Environment": {
                 "Variables": Match.object_like(
                     {
                         "BASE_URL": "https://nfc.example.com",
                         "SSM_PREFIX": "/bgstats-nfc",
                         "SHELF_MODE_TIMEOUT_SECONDS": "300",
+                        "AI_TITLES_ENABLED": "true",
+                        "TITLE_WORKER_FUNCTION_NAME": Match.any_value(),
+                    }
+                )
+            },
+        },
+    )
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Runtime": "python3.12",
+            "Handler": "bgstats_nfc.handlers.title_worker_handler.handler",
+            "Timeout": 90,
+            "Environment": {
+                "Variables": Match.object_like(
+                    {
+                        "AI_TITLES_ENABLED": "true",
                     }
                 )
             },
@@ -92,6 +110,17 @@ def test_cdk_stack_synthesizes_expected_resources() -> None:
         },
     )
 
+    # No IAM policy grants bedrock:InvokeModel
+    policies = template.find_resources("AWS::IAM::Policy")
+    for policy in policies.values():
+        statements = policy["Properties"]["PolicyDocument"]["Statement"]
+        for stmt in statements:
+            action = stmt.get("Action")
+            if isinstance(action, str):
+                assert action != "bedrock:InvokeModel"
+            elif isinstance(action, list):
+                assert "bedrock:InvokeModel" not in action
+
     # HTTP API + ACM Certificate + API Gateway Custom Domain + Route53 A Record
     template.resource_count_is("AWS::ApiGatewayV2::Api", 1)
     template.has_resource_properties(
@@ -134,3 +163,35 @@ def test_cdk_stack_without_custom_domain_synthesizes_cleanly() -> None:
     template.resource_count_is("AWS::CertificateManager::Certificate", 0)
     template.resource_count_is("AWS::ApiGatewayV2::DomainName", 0)
     template.resource_count_is("AWS::Route53::RecordSet", 0)
+
+
+def test_cdk_stack_with_ai_titles_disabled() -> None:
+    app = cdk.App()
+    stack = NfcControlStack(
+        app,
+        "TestNoAiTitlesStack",
+        enable_custom_domain=False,
+        enable_ai_titles=False,
+        allow_source_fallback=True,
+        env=cdk.Environment(account="123456789012", region="us-east-1"),
+    )
+    template = Template.from_stack(stack)
+    template.resource_count_is("AWS::Lambda::Function", 2)
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Handler": "bgstats_nfc.handlers.web_handler.handler",
+            "Environment": {
+                "Variables": Match.object_like({"AI_TITLES_ENABLED": "false"}),
+            },
+        },
+    )
+    policies = template.find_resources("AWS::IAM::Policy")
+    for policy in policies.values():
+        statements = policy["Properties"]["PolicyDocument"]["Statement"]
+        for stmt in statements:
+            action = stmt.get("Action")
+            if isinstance(action, str):
+                assert action != "bedrock:InvokeModel"
+            elif isinstance(action, list):
+                assert "bedrock:InvokeModel" not in action

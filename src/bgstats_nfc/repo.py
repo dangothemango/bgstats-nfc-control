@@ -20,6 +20,8 @@ from bgstats_nfc.models import (
     SessionStatus,
     ShelfModeState,
     ShelfRecord,
+    StreamTitleStyleGuide,
+    SuggestedStreamTitle,
     TagRecord,
     normalize_tag_id,
     utc_now_iso,
@@ -309,6 +311,98 @@ class NfcRepository:
         self.table.delete_item(Key={"PK": f"GAME#{game_id}", "SK": "META"})
         return existing
 
+    def append_game_recent_titles(
+        self,
+        game_id: str,
+        titles: list[str],
+        *,
+        max_items: int = 10,
+    ) -> GameRecord | None:
+        """Prepend new titles to a game's rolling deduped recent_stream_titles list."""
+        game = self.get_game(game_id)
+        if game is None:
+            return None
+
+        cap = max(1, int(max_items))
+        merged: list[str] = []
+        seen: set[str] = set()
+        for raw in [*titles, *game.recent_stream_titles]:
+            clean = (raw or "").strip()
+            if not clean:
+                continue
+            key = clean.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(clean)
+            if len(merged) >= cap:
+                break
+
+        try:
+            resp = self.table.update_item(
+                Key={"PK": f"GAME#{game_id}", "SK": "META"},
+                UpdateExpression="SET recent_stream_titles = :titles, updated_at = :u",
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeValues={
+                    ":titles": merged,
+                    ":u": utc_now_iso(),
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return GameRecord.model_validate(_strip_keys(resp["Attributes"]))
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ConditionalCheckFailedException":
+                return None
+            raise
+
+    def list_game_recent_titles(
+        self,
+        *,
+        game_id: str | None = None,
+        game_name: str | None = None,
+        limit: int = 10,
+    ) -> list[str]:
+        """Return up to `limit` recent AI titles for a game (with ad-hoc name fallback)."""
+        if limit <= 0:
+            return []
+
+        titles: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: str) -> bool:
+            clean = (raw or "").strip()
+            if not clean:
+                return False
+            key = clean.lower()
+            if key in seen:
+                return False
+            seen.add(key)
+            titles.append(clean)
+            return len(titles) >= limit
+
+        if game_id:
+            game = self.get_game(game_id)
+            if game is not None:
+                for title in game.recent_stream_titles:
+                    if _add(title):
+                        return titles
+
+        target_name = (game_name or "").strip().lower()
+        if game_id or target_name:
+            for session in self.list_sessions(limit=50):
+                matches_id = bool(game_id and session.game_id == game_id)
+                matches_name = bool(
+                    target_name and session.game_name.strip().lower() == target_name
+                )
+                if not (matches_id or matches_name):
+                    continue
+                for entry in session.suggested_stream_titles:
+                    if _add(entry.title):
+                        return titles
+
+        return titles
+
     # ------------------------------------------------------------------
     # Shelves
     # ------------------------------------------------------------------
@@ -427,6 +521,48 @@ class NfcRepository:
             }
         )
         return new_version
+
+    # ------------------------------------------------------------------
+    # Stream Title Style Guide
+    # ------------------------------------------------------------------
+
+    def get_style_guide(self) -> StreamTitleStyleGuide | None:
+        """Return the saved StreamTitleStyleGuide, or None if not yet configured."""
+        resp = self.table.get_item(Key={"PK": "STATE#config", "SK": "STREAM_TITLE_STYLE"})
+        item = resp.get("Item")
+        if not item:
+            return None
+        return StreamTitleStyleGuide.model_validate(_strip_keys(item))
+
+    def put_style_guide(self, guide: StreamTitleStyleGuide) -> StreamTitleStyleGuide:
+        """Persist the StreamTitleStyleGuide in DynamoDB."""
+        stored = guide.model_copy(update={"updated_at": utc_now_iso()})
+        item = _to_ddb(stored.model_dump())
+        item["PK"] = "STATE#config"
+        item["SK"] = "STREAM_TITLE_STYLE"
+        self.table.put_item(Item=item)
+        return stored
+
+    def list_recent_ai_titles(self, limit: int = 20) -> list[str]:
+        """Return deduplicated AI-generated titles from the most recent play sessions."""
+        if limit <= 0:
+            return []
+        sessions = self.list_sessions(limit=25)
+        titles: list[str] = []
+        seen: set[str] = set()
+        for session in sessions:
+            for entry in session.suggested_stream_titles:
+                clean = entry.title.strip()
+                if not clean:
+                    continue
+                key = clean.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                titles.append(clean)
+                if len(titles) >= limit:
+                    return titles
+        return titles
 
     # ------------------------------------------------------------------
     # Game Play Stats
@@ -550,6 +686,30 @@ class NfcRepository:
             return None
         self.table.delete_item(Key={"PK": f"SESSION#{session_id}", "SK": "META"})
         return existing
+
+    def set_session_suggested_titles(
+        self,
+        session_id: str,
+        titles: list[SuggestedStreamTitle],
+    ) -> PlaySession | None:
+        """Atomically update suggested_stream_titles without clobbering concurrent fields."""
+        try:
+            resp = self.table.update_item(
+                Key={"PK": f"SESSION#{session_id}", "SK": "META"},
+                UpdateExpression="SET suggested_stream_titles = :titles, updated_at = :u",
+                ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeValues={
+                    ":titles": _to_ddb([t.model_dump() for t in titles]),
+                    ":u": utc_now_iso(),
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return PlaySession.model_validate(_strip_keys(resp["Attributes"]))
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code == "ConditionalCheckFailedException":
+                return None
+            raise
 
     def list_sessions(
         self,

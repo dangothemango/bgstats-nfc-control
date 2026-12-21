@@ -12,6 +12,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_GEMINI_MODEL_ID = "gemini-helium"
+DEFAULT_GEMINI_COACH_MODEL_ID = "gemini-helium"
+
 
 class SecretResolver:
     """Lazy, TTL-cached resolver for SSM Parameter Store values."""
@@ -78,9 +81,16 @@ class Settings(BaseSettings):
     twitch_channel: str | None = None
     twitch_client_id: str | None = None
     twitch_client_secret: str | None = None
+    public_bgg_token: str | None = None
+    ai_titles_enabled: bool = False
+    gemini_api_key: str | None = None
+    gemini_model_id: str | None = None
+    gemini_coach_model_id: str | None = None
+    title_worker_function_name: str | None = None
 
     auth_disabled: bool = False
     cookie_secure: bool = True
+    dev_mode: bool = False
 
     def resolve_secret(
         self,
@@ -127,3 +137,21 @@ class Settings(BaseSettings):
 
     def get_twitch_client_secret(self, resolver: SecretResolver | None = None) -> str | None:
         return self.resolve_secret(self.twitch_client_secret, "twitch-client-secret", resolver)
+
+    def get_public_bgg_token(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.public_bgg_token, "public-bgg-token", resolver)
+
+    def get_gemini_api_key(self, resolver: SecretResolver | None = None) -> str | None:
+        return self.resolve_secret(self.gemini_api_key, "gemini-api-key", resolver)
+
+    def get_gemini_model_id(self, resolver: SecretResolver | None = None) -> str:
+        return (
+            self.resolve_secret(self.gemini_model_id, "gemini-model-id", resolver)
+            or DEFAULT_GEMINI_MODEL_ID
+        )
+
+    def get_gemini_coach_model_id(self, resolver: SecretResolver | None = None) -> str:
+        return (
+            self.resolve_secret(self.gemini_coach_model_id, "gemini-coach-model-id", resolver)
+            or DEFAULT_GEMINI_COACH_MODEL_ID
+        )

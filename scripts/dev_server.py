@@ -94,13 +94,21 @@ def main() -> None:
     os.environ.setdefault("AWS_SESSION_TOKEN", "testing")
     os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
+    raw_ai_enabled = os.getenv("AI_TITLES_ENABLED")
+    if raw_ai_enabled is None:
+        ai_titles_enabled = bool((os.getenv("GEMINI_API_KEY") or "").strip())
+    else:
+        ai_titles_enabled = raw_ai_enabled.strip().lower() in {"true", "1", "yes"}
+
     settings = Settings(
         table_name="bgstats-nfc-control-local",
         aws_region="us-east-1",
         base_url=f"http://{args.host}:{args.port}",
         owner_api_token=args.token,
+        ai_titles_enabled=ai_titles_enabled,
         auth_disabled=args.no_auth,
         cookie_secure=False,
+        dev_mode=True,
     )
 
     with mock_aws():
@@ -130,6 +138,11 @@ def main() -> None:
                 "BGG API     : not configured "
                 "(add BGG_API_TOKEN to .env for cover art thumbnails & BGG search)"
             )
+        if settings.ai_titles_enabled:
+            print("AI Titles   : enabled")
+        else:
+            print("AI Titles   : disabled (set AI_TITLES_ENABLED=true in .env to test)")
+        print(f"SE !bgg URL : http://{args.host}:{args.port}/api/public/bgg")
         if not args.no_auth:
             print(
                 f"Pair browser first: http://{args.host}:{args.port}/auth/setup?token={args.token}"

@@ -22,6 +22,10 @@ ENV_TO_SSM: tuple[tuple[str, str, str], ...] = (
     ("TWITCH_CHANNEL", "twitch-channel", "String"),
     ("TWITCH_CLIENT_ID", "twitch-client-id", "SecureString"),
     ("TWITCH_CLIENT_SECRET", "twitch-client-secret", "SecureString"),
+    ("PUBLIC_BGG_TOKEN", "public-bgg-token", "SecureString"),
+    ("GEMINI_API_KEY", "gemini-api-key", "SecureString"),
+    ("GEMINI_MODEL_ID", "gemini-model-id", "String"),
+    ("GEMINI_COACH_MODEL_ID", "gemini-coach-model-id", "String"),
 )
 
 

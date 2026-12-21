@@ -18,6 +18,7 @@ from bgstats_nfc.models import (
     utc_now_iso,
 )
 from bgstats_nfc.repo import NfcRepository
+from bgstats_nfc.services.ai_titles import StreamTitleGenerator, TitleTaskDispatcher
 from bgstats_nfc.services.bgstats import (
     BgStatsGame,
     BgStatsPlayer,
@@ -53,10 +54,57 @@ class SessionService:
         repo: NfcRepository,
         clock: Callable[[], int] | None = None,
         notifier: DiscordNotifier | None = None,
+        title_generator: StreamTitleGenerator | None = None,
+        title_dispatcher: TitleTaskDispatcher | None = None,
     ) -> None:
         self.repo = repo
         self.clock = clock or (lambda: int(time.time()))
         self.notifier = notifier
+        self.title_generator = title_generator
+        self.title_dispatcher = title_dispatcher
+
+    def populate_suggested_titles(self, session_id: str) -> PlaySession | None:
+        """Generate AI titles for an existing session, save atomically, and edit Discord."""
+        session = self.repo.get_session(session_id)
+        if session is None or session.status == "CANCELLED" or session.suggested_stream_titles:
+            return session
+        if (
+            self.title_generator is None
+            or self.notifier is None
+            or not self.notifier.is_configured()
+        ):
+            return session
+
+        try:
+            suggestions = self.title_generator.generate_titles(session)
+        except Exception as exc:
+            logger.warning("AI stream title generation failed: %s", type(exc).__name__)
+            return session
+        if not suggestions:
+            return session
+
+        updated = self.repo.set_session_suggested_titles(session_id, suggestions)
+        if updated is None:
+            return None
+        if updated.game_id:
+            try:
+                self.repo.append_game_recent_titles(
+                    updated.game_id,
+                    [t.title for t in suggestions],
+                    max_items=10,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record recent stream titles on game %s: %s",
+                    updated.game_id,
+                    type(exc).__name__,
+                )
+        if updated.discord_message_id:
+            try:
+                self.notifier.update_play_message(updated)
+            except Exception as exc:
+                logger.warning("Play title Discord edit failed: %s", type(exc).__name__)
+        return updated
 
     def _maybe_notify_play_started(self, session: PlaySession) -> PlaySession:
         if (
@@ -65,21 +113,35 @@ class SessionService:
             or session.discord_start_posted_at is not None
         ):
             return session
+        if not self.notifier.is_configured():
+            return session
         try:
             message_id = self.notifier.notify_play_started(session)
         except Exception as exc:
             logger.warning("Play start notification failed: %s", type(exc).__name__)
             return session
-        if message_id:
-            return self.repo.put_session(
-                session.model_copy(
-                    update={
-                        "discord_message_id": message_id,
-                        "discord_start_posted_at": utc_now_iso(),
-                    }
-                )
+        if not message_id:
+            return session
+
+        stored = self.repo.put_session(
+            session.model_copy(
+                update={
+                    "discord_message_id": message_id,
+                    "discord_start_posted_at": utc_now_iso(),
+                }
             )
-        return session
+        )
+        if not stored.suggested_stream_titles:
+            if self.title_dispatcher is not None:
+                try:
+                    self.title_dispatcher.dispatch(stored.session_id)
+                except Exception as exc:
+                    logger.warning("AI title background dispatch failed: %s", type(exc).__name__)
+            elif self.title_generator is not None:
+                populated = self.populate_suggested_titles(stored.session_id)
+                if populated is not None:
+                    return populated
+        return stored
 
     def _maybe_notify_play_ended(self, session: PlaySession) -> PlaySession:
         if (
